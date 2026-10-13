@@ -211,8 +211,10 @@ pub fn resolve_field_value(data: &Value, binding: &str, field_id: &str) -> Strin
     // 6. Page 4 Salary & Income calculations
     if binding == "page4.income.base_salary" {
         let h_sal = parse_numeric(get_nested_value(data, "page2.husband.salary"));
-        if h_sal > 0.0 {
-            return format!("{:.0}", h_sal);
+        let w_sal = parse_numeric(get_nested_value(data, "page2.wife.salary"));
+        let total_sal = h_sal + w_sal;
+        if total_sal > 0.0 {
+            return format!("{:.0}", total_sal);
         }
     }
 
@@ -278,14 +280,12 @@ pub fn resolve_field_value(data: &Value, binding: &str, field_id: &str) -> Strin
     }
 
     if binding == "page4.income.relatives_aid" {
-        let w_sal = parse_numeric(get_nested_value(data, "page2.wife.salary"));
         let r_val = parse_numeric(
             data.get("الدخل الشهري - مساعدات احد الافراد")
                 .or_else(|| data.get("الدخل الشهري - مساعدات أحد الأفراد")),
         );
-        let total = w_sal + r_val;
-        if total > 0.0 {
-            return format!("{:.0}", total);
+        if r_val > 0.0 {
+            return format!("{:.0}", r_val);
         }
     }
 

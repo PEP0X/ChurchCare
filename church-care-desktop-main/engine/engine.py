@@ -765,7 +765,9 @@ def resolve_field_value(data: Dict[str, Any], binding: str, field_id: str = "") 
         if explicit_val not in (None, ""):
             return str(explicit_val)
         h_sal = safe_float(data.get("page2", {}).get("husband", {}).get("salary"))
-        return f"{h_sal:.0f}" if h_sal > 0 else ""
+        w_sal = safe_float(data.get("page2", {}).get("wife", {}).get("salary"))
+        sal_tot = h_sal + w_sal
+        return f"{sal_tot:.0f}" if sal_tot > 0 else ""
 
     if binding in ("page4.income.side_project",):
         explicit_val = data.get("page4", {}).get("income", {}).get("side_project")
@@ -810,10 +812,8 @@ def resolve_field_value(data: Dict[str, Any], binding: str, field_id: str = "") 
         explicit_val = data.get("page4", {}).get("income", {}).get("relatives_aid")
         if explicit_val not in (None, ""):
             return str(explicit_val)
-        w_sal = safe_float(data.get("page2", {}).get("wife", {}).get("salary"))
         r_val = safe_float(data.get("الدخل الشهري - مساعدات احد الافراد") or data.get("الدخل الشهري - مساعدات أحد الأفراد"))
-        comb = w_sal + r_val
-        return f"{comb:.0f}" if comb > 0 else ""
+        return f"{r_val:.0f}" if r_val > 0 else ""
 
     # Page 4 Total Income
     if binding in ("page4.income.total_income",):
@@ -828,7 +828,9 @@ def resolve_field_value(data: Dict[str, Any], binding: str, field_id: str = "") 
                 if raw_k_val in (None, "", 0, "0"):
                     if k == "base_salary":
                         h_sal = safe_float(data.get("page2", {}).get("husband", {}).get("salary"))
-                        raw_k_val = h_sal if h_sal > 0 else ""
+                        w_sal = safe_float(data.get("page2", {}).get("wife", {}).get("salary"))
+                        sal_tot = h_sal + w_sal
+                        raw_k_val = sal_tot if sal_tot > 0 else ""
                     elif k == "side_project":
                         p_val = safe_float(data.get("الدخل الشهري - معاش") or data.get("page4", {}).get("pension"))
                         proj_groups = [
@@ -870,9 +872,8 @@ def resolve_field_value(data: Dict[str, Any], binding: str, field_id: str = "") 
 
                         raw_k_val = (proj_tot + p_val + fam_inc) if (proj_tot + p_val + fam_inc) > 0 else ""
                     elif k == "relatives_aid":
-                        w_sal = safe_float(data.get("page2", {}).get("wife", {}).get("salary"))
                         r_val = safe_float(data.get("الدخل الشهري - مساعدات احد الافراد") or data.get("الدخل الشهري - مساعدات أحد الأفراد"))
-                        raw_k_val = (w_sal + r_val) if (w_sal + r_val) > 0 else ""
+                        raw_k_val = r_val if r_val > 0 else ""
                 tot += safe_float(raw_k_val)
             except Exception:
                 pass

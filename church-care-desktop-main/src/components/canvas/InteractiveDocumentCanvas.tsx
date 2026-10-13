@@ -682,9 +682,9 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
     const familyMembersIncome = calculateFamilyMembersIncome(data);
     const husbandAbsent = isHusbandAbsent(data.page2?.husband);
     const wifeAbsent = isWifeAbsent(data.page2?.wife);
-    const baseTotal = husbandAbsent && husbandSalary === 0 ? 0 : husbandSalary;
+    const baseTotal = calculatePage2Salaries(data);
     const projectsAndPensionTotal = microProjectsSum + pensionVal + familyMembersIncome;
-    const relativesTotal = wifeSalary + relativesAid;
+    const relativesTotal = relativesAid;
     const husbandStatusLabel = getHusbandStatusLabel(data.page2?.husband);
     const wifeStatusLabel = getWifeStatusLabel(data.page2?.wife);
 
@@ -1957,7 +1957,11 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
               : isWifeDeceasedOrAbsent && !rawStr
               ? `(الزوجة ${wifeStatusLabel})`
               : isBaseSalary && !rawStr && baseTotal > 0
-              ? `مرتب الزوج: ${husbandSalary}`
+              ? (husbandSalary > 0 && wifeSalary > 0
+                  ? `مرتب الزوج (${husbandSalary}) + الزوجة (${wifeSalary})`
+                  : husbandSalary > 0
+                  ? `مرتب الزوج: ${husbandSalary}`
+                  : `مرتب الزوجة: ${wifeSalary}`)
               : isSideProject && !rawStr && projectsAndPensionTotal > 0
               ? [
                   microProjectsSum > 0 ? `مشروعات (${microProjectsSum})` : '',
@@ -1965,7 +1969,7 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
                   familyMembersIncome > 0 ? `دخل الأسرة (${familyMembersIncome})` : ''
                 ].filter(Boolean).join(' + ')
               : isRelativesAid && !rawStr && relativesTotal > 0
-              ? (wifeSalary > 0 && relativesAid > 0 ? `مرتب الزوجة (${wifeSalary}) + أقارب (${relativesAid})` : wifeSalary > 0 ? `مرتب الزوجة: ${wifeSalary}` : `أقارب: ${relativesAid}`)
+              ? `أقارب: ${relativesAid}`
               : (field.placeholder || '');
 
           return (

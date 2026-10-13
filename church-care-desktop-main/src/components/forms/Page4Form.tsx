@@ -30,9 +30,9 @@ export const Page4Form: React.FC<Page4FormProps> = ({ data, onChange }) => {
   const familyMembersIncome = calculateFamilyMembersIncome(data);
   const budgetInfo = calculateBudgetBalance(p4);
 
-  const combinedBase = husbandSalary;
+  const combinedBase = page2Salaries;
   const combinedSide = projectsSum + pensionVal + familyMembersIncome;
-  const combinedRelatives = wifeSalary + relativesAid;
+  const combinedRelatives = relativesAid;
 
   const addAid = () => {
     if (p4.church_aid.length >= 8) return;
@@ -243,15 +243,15 @@ export const Page4Form: React.FC<Page4FormProps> = ({ data, onChange }) => {
             </div>
             <div className="flex items-center justify-between">
               <div className="flex flex-col">
-                <span className="text-slate-300">المرتب الأساسي (مرتب الزوج):</span>
-                {husbandSalary > 0 && (
+                <span className="text-slate-300">المرتب الأساسي (مرتب الزوج / الزوجة):</span>
+                {combinedBase > 0 && (
                   <button
                     type="button"
-                    onClick={() => updateIncome("base_salary", String(husbandSalary))}
+                    onClick={() => updateIncome("base_salary", String(combinedBase))}
                     className="text-[10px] text-amber-400 hover:text-amber-300 text-right cursor-pointer"
-                    title="استيراد مرتب الزوج"
+                    title="استيراد المرتب الأساسي (الزوج / الزوجة)"
                   >
-                    ⚡ استخدام مرتب الزوج ({husbandSalary} ج.م)
+                    ⚡ استخدام المرتب الأساسي ({husbandSalary > 0 && wifeSalary > 0 ? `الزوج: ${husbandSalary} + الزوجة: ${wifeSalary} = ${combinedBase}` : `${combinedBase}`} ج.م)
                   </button>
                 )}
               </div>
@@ -259,7 +259,7 @@ export const Page4Form: React.FC<Page4FormProps> = ({ data, onChange }) => {
                 type="text"
                 value={p4.income.base_salary}
                 onChange={(e) => updateIncome("base_salary", e.target.value)}
-                placeholder={husbandSalary > 0 ? String(husbandSalary) : ""}
+                placeholder={combinedBase > 0 ? String(combinedBase) : ""}
                 className="w-28 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-white text-left font-mono"
               />
             </div>
@@ -302,15 +302,15 @@ export const Page4Form: React.FC<Page4FormProps> = ({ data, onChange }) => {
             </div>
             <div className="flex items-center justify-between">
               <div className="flex flex-col">
-                <span className="text-slate-300">المصدر الإضافي الثاني (مرتب الزوجة + أحد الأقارب):</span>
+                <span className="text-slate-300">المصدر الإضافي الثاني (مساعدات الأفراد والأقارب):</span>
                 {combinedRelatives > 0 && (
                   <button
                     type="button"
                     onClick={() => updateIncome("relatives_aid", String(combinedRelatives))}
                     className="text-[10px] text-amber-400 hover:text-amber-300 text-right cursor-pointer"
-                    title="استيراد مرتب الزوجة ومساعدات الأقارب"
+                    title="استيراد مساعدات الأقارب والأفراد"
                   >
-                    ⚡ مرتب الزوجة والأقارب ({combinedRelatives} ج.م)
+                    ⚡ مساعدات الأقارب والأفراد ({combinedRelatives} ج.م)
                   </button>
                 )}
                 {relativesAid > 0 && (

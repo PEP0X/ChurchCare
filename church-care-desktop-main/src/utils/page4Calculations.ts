@@ -243,10 +243,9 @@ export function calculateBudgetBalance(p4?: CaseStudyData["page4"] | null): Budg
 /**
  * Automatically recalculates all three tables on Page 4:
  * 1. Church Aid Total (`page4.total_church_aid`) and syncs to `page4.income.church_aid`
- * 2. Husband salary -> `page4.income.base_salary` (المرتب الأساسي)
- *    (or Wife salary if husband is deceased/absent)
- * 3. Wife salary + Middle table micro-projects -> `page4.income.side_project` (المصدر الإضافي الأول)
- * 4. Middle table relatives aid + pension -> `page4.income.relatives_aid` (المصدر الإضافي الثاني)
+ * 2. Husband + Wife salaries -> `page4.income.base_salary` (المرتب الأساسي)
+ * 3. Middle table micro-projects + pension + family members income -> `page4.income.side_project` (المصدر الإضافي الأول)
+ * 4. Middle table relatives aid -> `page4.income.relatives_aid` (المصدر الإضافي الثاني / مساعدات الأفراد)
  * 5. Instant zeroing/clearing when any source field is erased (prevents stuck leftover digits like "2")
  * 6. Total Monthly Income (`page4.income.total_income`)
  * 7. Total Monthly Expenses (`page4.expenses.total_expenses`)
@@ -302,14 +301,17 @@ export function recalculatePage4Totals(
     const husbandAbsent = isHusbandAbsent(rootData?.page2?.husband);
 
     // 1) المرتب الأساسي (base_salary):
-    // مرتب الزوج
-    const primarySalary = husbandAbsent && husbandSalary === 0 ? 0 : husbandSalary;
+    // إجمالي مرتب الزوج والزوجة
+    const page2Salaries = calculatePage2Salaries(rootData);
 
     if (triggeredBinding !== "page4.income.base_salary") {
-      const hasBaseSources = Boolean(rootData?.page2?.husband && "salary" in rootData.page2.husband);
+      const hasBaseSources = Boolean(
+        (rootData?.page2?.husband && "salary" in rootData.page2.husband) ||
+        (rootData?.page2?.wife && "salary" in rootData.page2.wife)
+      );
 
-      if (primarySalary > 0) {
-        currentIncome.base_salary = String(primarySalary);
+      if (page2Salaries > 0) {
+        currentIncome.base_salary = String(page2Salaries);
       } else if (hasBaseSources) {
         currentIncome.base_salary = "";
       }
@@ -335,17 +337,14 @@ export function recalculatePage4Totals(
     }
 
     // 3) المصدر الإضافي الثاني (relatives_aid):
-    // مرتب الزوجة + مساعدات أحد الأفراد
+    // مساعدات أحد الأفراد من الجدول الأوسط
     if (triggeredBinding !== "page4.income.relatives_aid") {
-      const combinedRelatives = wifeSalary + relativesAid;
-
       const hasRelativesSource =
-        Boolean(rootData?.page2?.wife && "salary" in rootData.page2.wife) ||
         "الدخل الشهري - مساعدات احد الافراد" in rootData ||
         "الدخل الشهري - مساعدات أحد الأفراد" in rootData;
 
-      if (combinedRelatives > 0) {
-        currentIncome.relatives_aid = String(combinedRelatives);
+      if (relativesAid > 0) {
+        currentIncome.relatives_aid = String(relativesAid);
       } else if (hasRelativesSource) {
         currentIncome.relatives_aid = "";
       }
