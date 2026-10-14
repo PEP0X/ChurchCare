@@ -9,9 +9,10 @@ echo "============================================================"
 echo ""
 
 cleanup() {
+    trap - EXIT INT TERM
     echo ""
     echo "[*] Stopping microservice and dashboard..."
-    kill 0
+    kill 0 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
