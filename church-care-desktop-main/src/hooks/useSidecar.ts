@@ -55,12 +55,27 @@ export function useSidecar() {
             });
 
             const res = JSON.parse(responseStr);
-            if (res.result && res.result.status === "success") {
+            const isSuccess = res.status === "success" || res.result?.status === "success";
+
+            if (isSuccess) {
+              const outPath =
+                res.result?.output_path ||
+                res.result?.file_path ||
+                res.output_path ||
+                res.file_path ||
+                outputPath;
+              const pagesCount = res.result?.pages || res.pages || 6;
+              const size =
+                res.result?.size_bytes ||
+                res.result?.file_size_bytes ||
+                res.size_bytes ||
+                res.file_size_bytes;
+
               const result: GeneratePdfResult = {
                 status: "success",
-                outputPath: res.result.output_path,
-                pages: res.result.pages,
-                sizeBytes: res.result.size_bytes
+                outputPath: outPath,
+                pages: pagesCount,
+                sizeBytes: size
               };
               setLastResult(result);
               setIsGenerating(false);

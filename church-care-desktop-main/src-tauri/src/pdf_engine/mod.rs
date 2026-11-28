@@ -22,6 +22,8 @@ use self::stamper::{
 const REGULAR_FONT_BYTES: &[u8] = include_bytes!("../../../fonts/IBMPlexSansArabic-Regular.ttf");
 const BOLD_FONT_BYTES: &[u8] = include_bytes!("../../../fonts/IBMPlexSansArabic-Bold.ttf");
 
+static TEMPLATE_BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
 /// Locates the base template PDF across known deployment and dev locations
 pub fn find_template_pdf() -> Result<PathBuf, String> {
     let filename = "بحث أخوة الرب 2026 V3.pdf";
@@ -60,6 +62,17 @@ pub fn find_template_pdf() -> Result<PathBuf, String> {
         "لم يتم العثور على ملف قالب PDF الأصلي ('{}') في مسارات المشروع أو المجلد المرفق.",
         filename
     ))
+}
+
+/// Cached access to template PDF bytes in memory for ultra-fast (sub-millisecond) loads
+pub fn get_template_bytes() -> Result<&'static [u8], String> {
+    if let Some(bytes) = TEMPLATE_BYTES.get() {
+        return Ok(bytes.as_slice());
+    }
+    let path = find_template_pdf()?;
+    let bytes = fs::read(&path).map_err(|e| format!("فشل قراءة ملف قالب الـ PDF الأصلي: {}", e))?;
+    let _ = TEMPLATE_BYTES.set(bytes);
+    Ok(TEMPLATE_BYTES.get().unwrap().as_slice())
 }
 
 /// Helper to ensure a page dictionary has a valid `/Resources` dictionary with `/Font` and `/XObject`
@@ -215,14 +228,19 @@ pub fn generate_pdf_native(payload_json: &str) -> Result<String, String> {
     let root_val: Value = serde_json::from_str(payload_json)
         .map_err(|e| format!("خطأ في قراءة بيانات JSON المرسلة: {}", e))?;
 
-    let data = root_val.get("data").unwrap_or(&root_val);
-    let layout = root_val.get("layout");
-    let output_path_opt = root_val.get("output_path").and_then(|v| v.as_str());
+    // Robust extraction: support both direct payload and JSON-RPC nested params
+    let params = root_val.get("params").unwrap_or(&root_val);
+    let data = params.get("data").unwrap_or(params);
+    let layout = params.get("layout");
+    let output_path_opt = params
+        .get("output_path")
+        .or_else(|| root_val.get("output_path"))
+        .and_then(|v| v.as_str());
 
-    // 1. Locate and load base template PDF
-    let template_path = find_template_pdf()?;
-    let mut doc = Document::load(&template_path)
-        .map_err(|e| format!("فشل تحميل ملف قالب الـ PDF الأصلي: {:?}", e))?;
+    // 1. Locate and load base template PDF directly from memory cache (0ms I/O)
+    let template_bytes = get_template_bytes()?;
+    let mut doc = Document::load_mem(template_bytes)
+        .map_err(|e| format!("فشل تحميل ملف قالب الـ PDF الأصلي من الذاكرة: {:?}", e))?;
 
     // 2. Parse embedded TrueType faces for HarfBuzz shaping
     let regular_face = Face::from_slice(REGULAR_FONT_BYTES, 0)
@@ -419,16 +437,243 @@ pub fn generate_pdf_native(payload_json: &str) -> Result<String, String> {
 
     let elapsed = start_time.elapsed();
     let file_size = fs::metadata(&final_dest).map(|m| m.len()).unwrap_or(0);
+    let final_path_str = final_dest.to_string_lossy().to_string();
 
     let result_obj = serde_json::json!({
         "status": "success",
-        "file_path": final_dest.to_string_lossy(),
+        "file_path": &final_path_str,
+        "output_path": &final_path_str,
         "file_size_bytes": file_size,
+        "size_bytes": file_size,
+        "pages": doc.get_pages().len(),
         "elapsed_ms": elapsed.as_millis(),
-        "engine": "native_rust_lopdf"
+        "engine": "native_rust_lopdf",
+        "result": {
+            "status": "success",
+            "file_path": &final_path_str,
+            "output_path": &final_path_str,
+            "file_size_bytes": file_size,
+            "size_bytes": file_size,
+            "pages": doc.get_pages().len(),
+            "elapsed_ms": elapsed.as_millis(),
+            "engine": "native_rust_lopdf"
+        }
     });
 
     Ok(result_obj.to_string())
+}
+
+/// Multi-threaded batch PDF generation powered by Rayon parallel processing
+pub fn batch_export_native(
+    cases_payloads: &[String],
+    merged_file_path: Option<String>,
+) -> Result<String, String> {
+    use rayon::prelude::*;
+    let start_time = Instant::now();
+
+    if cases_payloads.is_empty() {
+        return Err("قائمة الحالات المراد تصديرها فارغة".to_string());
+    }
+
+    // ⚡ Execute all cases in parallel across all CPU cores simultaneously
+    let results: Result<Vec<String>, String> = cases_payloads
+        .par_iter()
+        .map(|payload| {
+            let res_str = generate_pdf_native(payload)?;
+            let v: Value = serde_json::from_str(&res_str)
+                .map_err(|e| format!("خطأ في قراءة استجابة التوليد: {}", e))?;
+            let path = v
+                .get("output_path")
+                .or_else(|| v.get("file_path"))
+                .or_else(|| v.get("result").and_then(|r| r.get("output_path")))
+                .or_else(|| v.get("result").and_then(|r| r.get("file_path")))
+                .and_then(|p| p.as_str())
+                .ok_or_else(|| "تعذر الحصول على مسار الملف الناتج".to_string())?;
+            Ok(path.to_string())
+        })
+        .collect();
+
+    let generated_paths = results?;
+
+    // If merging is requested, merge all generated PDFs in memory
+    if let Some(ref merged_path) = merged_file_path {
+        let merge_res = merge_pdfs_native(&generated_paths, merged_path)?;
+        return Ok(merge_res);
+    }
+
+    let elapsed = start_time.elapsed();
+    let result_obj = serde_json::json!({
+        "status": "success",
+        "count": generated_paths.len(),
+        "elapsed_ms": elapsed.as_millis(),
+        "paths": generated_paths
+    });
+
+    Ok(result_obj.to_string())
+}
+
+/// Scans a directory for .care and .json files recursively and returns their sorted paths
+pub fn scan_care_files_in_dir(dir_path: &str) -> Result<Vec<String>, String> {
+    use std::fs;
+    use std::path::Path;
+
+    let mut results = Vec::new();
+    let root = Path::new(dir_path);
+    if !root.exists() || !root.is_dir() {
+        return Err(format!("المجلد غير موجود: {}", dir_path));
+    }
+
+    fn visit_dir(dir: &Path, results: &mut Vec<String>) -> std::io::Result<()> {
+        if dir.is_dir() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = visit_dir(&path, results);
+                } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    let ext_lower = ext.to_lowercase();
+                    if ext_lower == "care" || ext_lower == "json" {
+                        results.push(path.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    visit_dir(root, &mut results).map_err(|e| format!("فشل مسح المجلد: {}", e))?;
+    results.sort();
+    Ok(results)
+}
+
+/// Merges multiple PDF files into a single unified print-ready master PDF document
+pub fn merge_pdfs_native(input_paths: &[String], output_path: &str) -> Result<String, String> {
+    use std::collections::BTreeMap;
+
+    if input_paths.is_empty() {
+        return Err("قائمة ملفات الـ PDF المراد دمجها فارغة.".to_string());
+    }
+
+    let start_time = Instant::now();
+    let mut documents = Vec::new();
+
+    for p in input_paths {
+        let doc = Document::load(p).map_err(|e| format!("فشل قراءة ملف الـ PDF '{}': {:?}", p, e))?;
+        documents.push(doc);
+    }
+
+    let mut max_id = 1;
+    let mut documents_pages = BTreeMap::new();
+    let mut documents_objects = BTreeMap::new();
+    let mut document = Document::with_version("1.5");
+
+    for mut doc in documents {
+        doc.renumber_objects_with(max_id);
+        max_id = doc.max_id + 1;
+
+        for (_, object_id) in doc.get_pages() {
+            if let Ok(obj) = doc.get_object(object_id) {
+                documents_pages.insert(object_id, obj.to_owned());
+            }
+        }
+        documents_objects.extend(doc.objects);
+    }
+
+    let mut catalog_object: Option<(ObjectId, Object)> = None;
+    let mut pages_object: Option<(ObjectId, Object)> = None;
+
+    for (object_id, object) in documents_objects.iter() {
+        match object.type_name().unwrap_or("") {
+            "Catalog" => {
+                catalog_object = Some((
+                    if let Some((id, _)) = catalog_object {
+                        id
+                    } else {
+                        *object_id
+                    },
+                    object.clone(),
+                ));
+            }
+            "Pages" => {
+                if let Ok(dictionary) = object.as_dict() {
+                    let mut dictionary = dictionary.clone();
+                    if let Some((_, ref old_obj)) = pages_object {
+                        if let Ok(old_dictionary) = old_obj.as_dict() {
+                            dictionary.extend(old_dictionary);
+                        }
+                    }
+
+                    pages_object = Some((
+                        if let Some((id, _)) = pages_object {
+                            id
+                        } else {
+                            *object_id
+                        },
+                        Object::Dictionary(dictionary),
+                    ));
+                }
+            }
+            "Page" | "Outlines" | "Outline" => {}
+            _ => {
+                document.objects.insert(*object_id, object.clone());
+            }
+        }
+    }
+
+    let pages_object = pages_object.ok_or_else(|| "لم يتم العثور على كائن الصفحات الرئيسي Pages.".to_string())?;
+    let catalog_object = catalog_object.ok_or_else(|| "لم يتم العثور على كائن الفهرس الرئيسي Catalog.".to_string())?;
+
+    for (object_id, object) in documents_pages.iter() {
+        if let Ok(dictionary) = object.as_dict() {
+            let mut dictionary = dictionary.clone();
+            dictionary.set("Parent", pages_object.0);
+            document.objects.insert(*object_id, Object::Dictionary(dictionary));
+        }
+    }
+
+    if let Ok(dictionary) = pages_object.1.as_dict() {
+        let mut dictionary = dictionary.clone();
+        dictionary.set("Count", documents_pages.len() as u32);
+        dictionary.set(
+            "Kids",
+            documents_pages
+                .into_keys()
+                .map(Object::Reference)
+                .collect::<Vec<_>>(),
+        );
+        document.objects.insert(pages_object.0, Object::Dictionary(dictionary));
+    }
+
+    if let Ok(dictionary) = catalog_object.1.as_dict() {
+        let mut dictionary = dictionary.clone();
+        dictionary.set("Pages", pages_object.0);
+        dictionary.remove(b"Outlines");
+        document.objects.insert(catalog_object.0, Object::Dictionary(dictionary));
+    }
+
+    document.trailer.set("Root", catalog_object.0);
+    document.max_id = document.objects.len() as u32;
+    document.renumber_objects();
+    document.adjust_zero_pages();
+    document.compress();
+
+    let out_path = PathBuf::from(output_path);
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    document.save(&out_path).map_err(|e| format!("فشل حفظ ملف الـ PDF المدمج: {:?}", e))?;
+
+    let file_size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    let elapsed = start_time.elapsed();
+
+    Ok(serde_json::json!({
+        "status": "success",
+        "file_path": out_path.to_string_lossy(),
+        "file_size_bytes": file_size,
+        "elapsed_ms": elapsed.as_millis(),
+        "input_files_count": input_paths.len(),
+    }).to_string())
 }
 
 #[cfg(test)]
@@ -506,6 +751,50 @@ mod tests {
         println!("ELAPSED TIME: {} ms", elapsed_ms);
         assert!(file_size > 100_000, "PDF size must be valid");
         assert!(std::path::Path::new(file_path).exists(), "Output PDF must exist");
+    }
+
+    #[test]
+    fn test_merge_pdfs_native() {
+        let test_payload = serde_json::json!({
+            "data": { "page1": { "church_study_id": "1" } },
+            "layout": { "pages": [] }
+        });
+
+        let pdf1 = generate_pdf_native(&test_payload.to_string()).unwrap();
+        let pdf2 = generate_pdf_native(&test_payload.to_string()).unwrap();
+        let path1 = serde_json::from_str::<serde_json::Value>(&pdf1).unwrap()["file_path"].as_str().unwrap().to_string();
+        let path2 = serde_json::from_str::<serde_json::Value>(&pdf2).unwrap()["file_path"].as_str().unwrap().to_string();
+
+        let out_merged = std::env::temp_dir().join("test_merged_output.pdf");
+        let res_str = merge_pdfs_native(&[path1, path2], &out_merged.to_string_lossy()).unwrap();
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["status"], "success");
+        assert!(out_merged.exists());
+        let _ = std::fs::remove_file(out_merged);
+    }
+
+    #[test]
+    fn test_batch_export_native_parallel() {
+        let test_payload1 = serde_json::json!({
+            "data": { "page1": { "church_study_id": "101" } },
+            "layout": { "pages": [] }
+        }).to_string();
+
+        let test_payload2 = serde_json::json!({
+            "data": { "page1": { "church_study_id": "102" } },
+            "layout": { "pages": [] }
+        }).to_string();
+
+        let out_merged = std::env::temp_dir().join("test_batch_parallel_output.pdf");
+        let res_str = batch_export_native(
+            &[test_payload1, test_payload2],
+            Some(out_merged.to_string_lossy().to_string())
+        ).expect("Batch export parallel failed");
+
+        let res: serde_json::Value = serde_json::from_str(&res_str).unwrap();
+        assert_eq!(res["status"], "success");
+        assert!(out_merged.exists());
+        let _ = std::fs::remove_file(out_merged);
     }
 }
 

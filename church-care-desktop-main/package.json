@@ -10,7 +10,8 @@
     "tauri": "tauri",
     "build:sidecar": "bun scripts/build_sidecar.js",
     "package:mac": "bun run build:sidecar && bun run tauri build -- --target aarch64-apple-darwin",
-    "package:win": "bun run build:sidecar && bun run tauri build"
+    "package:win": "bun run build:sidecar && bun run tauri build",
+    "test": "bun test tests"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

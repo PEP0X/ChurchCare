@@ -31,8 +31,8 @@ export const Page4Form: React.FC<Page4FormProps> = ({ data, onChange }) => {
   const budgetInfo = calculateBudgetBalance(p4);
 
   const combinedBase = page2Salaries;
-  const combinedSide = projectsSum + pensionVal + familyMembersIncome;
-  const combinedRelatives = relativesAid;
+  const combinedSide = projectsSum + pensionVal;
+  const combinedRelatives = relativesAid + familyMembersIncome;
 
   const addAid = () => {
     if (p4.church_aid.length >= 8) return;
@@ -271,9 +271,9 @@ export const Page4Form: React.FC<Page4FormProps> = ({ data, onChange }) => {
                     type="button"
                     onClick={() => updateIncome("side_project", String(combinedSide))}
                     className="text-[10px] text-amber-400 hover:text-amber-300 text-right cursor-pointer"
-                    title="استيراد مشروعات الجدول الأوسط والمعاش ودخل أفراد الأسرة"
+                    title="استيراد مشروعات الجدول الأوسط والمعاش"
                   >
-                    ⚡ المشروعات ودخل الأسرة والمعاش ({combinedSide} ج.م)
+                    ⚡ المشروعات والمعاش ({combinedSide} ج.م)
                   </button>
                 )}
                 {projectsSum > 0 && (
@@ -284,11 +284,6 @@ export const Page4Form: React.FC<Page4FormProps> = ({ data, onChange }) => {
                 {pensionVal > 0 && (
                   <span className="text-[10px] text-amber-300 text-right font-medium">
                     المعاش: {pensionVal} ج.م
-                  </span>
-                )}
-                {familyMembersIncome > 0 && (
-                  <span className="text-[10px] text-sky-300 text-right font-medium">
-                    دخل أفراد الأسرة: {familyMembersIncome} ج.م
                   </span>
                 )}
               </div>
@@ -302,20 +297,25 @@ export const Page4Form: React.FC<Page4FormProps> = ({ data, onChange }) => {
             </div>
             <div className="flex items-center justify-between">
               <div className="flex flex-col">
-                <span className="text-slate-300">المصدر الإضافي الثاني (مساعدات الأفراد والأقارب):</span>
+                <span className="text-slate-300">المصدر الإضافي الثاني (أحد الأقارب / دخل الأبناء):</span>
                 {combinedRelatives > 0 && (
                   <button
                     type="button"
                     onClick={() => updateIncome("relatives_aid", String(combinedRelatives))}
                     className="text-[10px] text-amber-400 hover:text-amber-300 text-right cursor-pointer"
-                    title="استيراد مساعدات الأقارب والأفراد"
+                    title="استيراد دخل الأبناء ومساعدات أحد الأقارب"
                   >
-                    ⚡ مساعدات الأقارب والأفراد ({combinedRelatives} ج.م)
+                    ⚡ أحد الأقارب ودخل الأبناء ({combinedRelatives} ج.م)
                   </button>
+                )}
+                {familyMembersIncome > 0 && (
+                  <span className="text-[10px] text-sky-300 text-right font-medium">
+                    دخل الأبناء / الأسرة: {familyMembersIncome} ج.م
+                  </span>
                 )}
                 {relativesAid > 0 && (
                   <span className="text-[10px] text-emerald-400 text-right font-medium">
-                    مساعدات الأفراد: {relativesAid} ج.م
+                    مساعدات أحد الأفراد: {relativesAid} ج.م
                   </span>
                 )}
               </div>

@@ -30,6 +30,7 @@ unicode-bidi = "0.3"
 rustybuzz = "0.18"
 ttf-parser = "0.25"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rayon = "1.10"
 
 [profile.release]
 opt-level = 3

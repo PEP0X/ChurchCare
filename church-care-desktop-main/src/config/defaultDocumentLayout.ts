@@ -2981,7 +2981,7 @@ export const DEFAULT_DOCUMENT_LAYOUT: DocumentLayout = {
       "id": "p4_inc_relatives",
       "page": 4,
       "type": "number",
-      "label": "دخل - أقارب",
+      "label": "دخل - أحد الأقارب",
       "binding": "page4.income.relatives_aid",
       "rect": {
         "left": 46.23,

@@ -104,31 +104,7 @@ fn read_image_data_url(path: String) -> Result<String, String> {
     Ok(format!("data:{};base64,{}", mime, b64))
 }
 
-#[tauri::command]
-fn generate_pdf_native(payload: String) -> Result<String, String> {
-    let lic_status = security::licensing::check_local_license();
-    if !lic_status.is_licensed {
-        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
-    }
-    pdf_engine::generate_pdf_native(&payload)
-}
-
-#[tauri::command]
-fn generate_pdf_engine(payload: String) -> Result<String, String> {
-    // 🛡️ SECURITY GUARD: Block PDF generation if license is invalid
-    let lic_status = security::licensing::check_local_license();
-    if !lic_status.is_licensed {
-        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
-    }
-
-    // 🚀 ULTRA-FAST NATIVE RUST ENGINE (Executes in-memory in ~15ms)
-    match pdf_engine::generate_pdf_native(&payload) {
-        Ok(result) => return Ok(result),
-        Err(e) => {
-            eprintln!("[Native Rust PDF Engine]: Falling back to legacy Python engine: {}", e);
-        }
-    }
-
+fn execute_python_engine_rpc(payload: &str) -> Result<String, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     use std::path::PathBuf;
@@ -177,6 +153,7 @@ fn generate_pdf_engine(payload: String) -> Result<String, String> {
 
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
+    #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
     // Helper closure to inject standard environment variables and silent flags into Command
@@ -231,7 +208,7 @@ fn generate_pdf_engine(payload: String) -> Result<String, String> {
 
     let mut child = if let (Some(uv), Some(script)) = (uv_path, &py_script) {
         let mut cmd = Command::new(uv);
-        cmd.args(["run", "--with", "pymupdf,arabic-reshaper,python-bidi,pillow", python_cmd, script.to_str().unwrap()]);
+        cmd.args(["run", "--with", "pymupdf,arabic-reshaper,python-bidi,pillow", python_cmd, script.to_str().unwrap(), "--stdio"]);
         configure_cmd(cmd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -247,7 +224,7 @@ fn generate_pdf_engine(payload: String) -> Result<String, String> {
                         .spawn()
                 } else {
                     let mut cmd_py = Command::new(python_cmd);
-                    cmd_py.arg(script.to_str().unwrap());
+                    cmd_py.args([script.to_str().unwrap(), "--stdio"]);
                     configure_cmd(cmd_py)
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
@@ -266,7 +243,7 @@ fn generate_pdf_engine(payload: String) -> Result<String, String> {
             .map_err(|e| format!("فشل تشغيل محرك PDF المدمج: {}", e))?
     } else if let Some(script) = py_script {
         let mut cmd_py = Command::new(python_cmd);
-        cmd_py.arg(script.to_str().unwrap());
+        cmd_py.args([script.to_str().unwrap(), "--stdio"]);
         configure_cmd(cmd_py)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -308,6 +285,83 @@ fn generate_pdf_engine(payload: String) -> Result<String, String> {
     }
 }
 
+#[tauri::command]
+fn generate_pdf_native(payload: String) -> Result<String, String> {
+    let lic_status = security::licensing::check_local_license();
+    if !lic_status.is_licensed {
+        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
+    }
+    execute_python_engine_rpc(&payload)
+}
+
+#[tauri::command]
+fn merge_pdfs_native(input_paths: Vec<String>, output_path: String) -> Result<String, String> {
+    let lic_status = security::licensing::check_local_license();
+    if !lic_status.is_licensed {
+        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
+    }
+    let rpc_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "merge_pdfs",
+        "params": {
+            "input_paths": input_paths,
+            "output_path": output_path
+        }
+    });
+    execute_python_engine_rpc(&rpc_req.to_string())
+}
+
+#[tauri::command]
+fn scan_care_files_in_dir(dir_path: String) -> Result<Vec<String>, String> {
+    let lic_status = security::licensing::check_local_license();
+    if !lic_status.is_licensed {
+        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
+    }
+    pdf_engine::scan_care_files_in_dir(&dir_path)
+}
+
+#[tauri::command]
+fn batch_export_native(
+    cases_payloads: Vec<String>,
+    merged_file_path: Option<String>,
+) -> Result<String, String> {
+    let lic_status = security::licensing::check_local_license();
+    if !lic_status.is_licensed {
+        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
+    }
+
+    let mut items = Vec::new();
+    for p in &cases_payloads {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(p) {
+            items.push(val);
+        }
+    }
+
+    let rpc_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "batch_export",
+        "params": {
+            "items": items,
+            "merged_file_path": merged_file_path
+        }
+    });
+
+    execute_python_engine_rpc(&rpc_req.to_string())
+}
+
+#[tauri::command]
+fn generate_pdf_engine(payload: String) -> Result<String, String> {
+    // 🛡️ SECURITY GUARD: Block PDF generation if license is invalid
+    let lic_status = security::licensing::check_local_license();
+    if !lic_status.is_licensed {
+        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
+    }
+
+    execute_python_engine_rpc(&payload)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -318,6 +372,9 @@ pub fn run() {
             save_layout_file,
             generate_pdf_native,
             generate_pdf_engine,
+            batch_export_native,
+            merge_pdfs_native,
+            scan_care_files_in_dir,
             save_text_file,
             read_text_file,
             read_image_data_url,

@@ -4,6 +4,7 @@ import { parseEgyptianNationalId } from '../../hooks/useNationalId';
 import { DocumentLayout, FieldConfig } from '../../types/layout';
 import { DEFAULT_DOCUMENT_LAYOUT } from '../../config/defaultDocumentLayout';
 import { getTemplatePageImage } from '../../utils/templateImages';
+import { applyFieldChange, getValueByPath, setValueByPath } from '../../utils/fieldBindings';
 import {
   recalculatePage4Totals,
   calculatePage2Salaries,
@@ -50,267 +51,7 @@ interface InteractiveDocumentCanvasProps {
   lockedChurchName?: string | null;
 }
 
-const BINDING_ALIASES: Record<string, string[]> = {
-  "page6.head_name": ["page6.family_head", "page2.husband.name", "page2.wife.name"],
-  "page6.family_head": ["page6.head_name", "page2.husband.name", "page2.wife.name"],
-  "page6.church_id": ["page6.church_records_id", "page1.church_study_id"],
-  "page6.church_records_id": ["page6.church_id", "page1.church_study_id"],
-  "page6.care_id": ["page6.cathedral_care_id", "page1.cathedral_care_id"],
-  "page6.cathedral_care_id": ["page6.care_id", "page1.cathedral_care_id"],
-  "page6.member_id": ["page6.church_membership_id", "page1.church_membership_id"],
-  "page6.church_membership_id": ["page6.member_id", "page1.church_membership_id"],
-  "page5.other_notes": ["page5.notes"],
-  "page5.notes": ["page5.other_notes"],
-  "page4.total_church_aid": ["page4.church_aid.Total", "page4.church_aid_total"],
-  "page4.church_aid.Total": ["page4.total_church_aid", "page4.church_aid_total"],
-  "page4.church_aid_total": ["page4.total_church_aid", "page4.church_aid.Total"],
-  "page4.church_aid_total_notes": ["page4.church_aid.purpose"],
-  "page4.church_aid.purpose": ["page4.church_aid_total_notes"],
-  "الدخل الشهري - معاش": ["page4.income.pension", "page4.pension"],
-  "page4.income.pension": ["الدخل الشهري - معاش", "page4.pension"],
-  "page4.pension": ["الدخل الشهري - معاش", "page4.income.pension"],
-  "page3.family_members_notes": ["Page3.comment1"],
-  "Page3.comment1": ["page3.family_members_notes"],
-  "page3.other_members_notes": ["Page3.comment2"],
-  "Page3.comment2": ["page3.other_members_notes"],
-  "page3.medical_conditions.continuous_treatment": ["Page3.medicine", "page3.medicine"],
-  "Page3.medicine": ["page3.medical_conditions.continuous_treatment", "page3.medicine"],
-  "page2.gov_programs.has_ration_card": ["custom.select_6228"],
-  "custom.select_6228": ["page2.gov_programs.has_ration_card"],
-  "page2.housing_type": ["Page2.live", "page2.address.housing_type"],
-  "Page2.live": ["page2.housing_type", "page2.address.housing_type"],
-  "page2.emergency_contacts[0].name": ["Page2.name1"],
-  "Page2.name1": ["page2.emergency_contacts[0].name"],
-  "page2.emergency_contacts[0].phone": ["Page2.number1"],
-  "Page2.number1": ["page2.emergency_contacts[0].phone"],
-  "page2.emergency_contacts[1].name": ["Page2.name2"],
-  "Page2.name2": ["page2.emergency_contacts[1].name"],
-  "page2.emergency_contacts[1].phone": ["Page2.number2"],
-  "Page2.number2": ["page2.emergency_contacts[1].phone"],
-  "page2.emergency_contacts[2].name": ["Page2.name3"],
-  "Page2.name3": ["page2.emergency_contacts[2].name"],
-  "page2.emergency_contacts[2].phone": ["Page2.number3"],
-  "Page2.number3": ["page2.emergency_contacts[2].phone"],
-  "page2.emergency_contacts[3].name": ["Page2.name4"],
-  "Page2.name4": ["page2.emergency_contacts[3].name"],
-  "page2.emergency_contacts[3].phone": ["Page2.number4"],
-  "Page2.number4": ["page2.emergency_contacts[3].phone"],
-  "page2.address.housing_notes": ["page2.address.notes"],
-  "page2.address.notes": ["page2.address.housing_notes"],
-  "page1.church_name": ["Page1.churchName"],
-  "husband_id_image": ["page1.husband_id_image"],
-  "page1.husband_id_image": ["husband_id_image"],
-  "husband_id_back_image": ["page1.husband_id_back_image"],
-  "page1.husband_id_back_image": ["husband_id_back_image"],
-  "wife_id_image": ["page1.wife_id_image"],
-  "page1.wife_id_image": ["wife_id_image"],
-  "wife_id_back_image": ["page1.wife_id_back_image"],
-  "page1.wife_id_back_image": ["wife_id_back_image"]
-};
-
-// Utility: Retrieve value by path like "page2.husband.name" or "page3.family_members[0].name"
-function getValueByPath(obj: any, path: string): any {
-  if (!path || !obj) return '';
-
-  // Direct root key check (e.g. Arabic strings like "الدخل الشهري - معاش" or image bindings)
-  if (obj[path] !== undefined && obj[path] !== '') return obj[path];
-
-  // Specific Page 4 pension fallback check
-  if (path === 'الدخل الشهري - معاش' || path === 'page4.income.pension' || path === 'page4.pension') {
-    if (obj['الدخل الشهري - معاش'] !== undefined && obj['الدخل الشهري - معاش'] !== '') return obj['الدخل الشهري - معاش'];
-    if (obj?.page4?.income?.pension !== undefined && obj?.page4?.income?.pension !== '') return obj.page4.income.pension;
-    if (obj?.page4?.pension !== undefined && obj?.page4?.pension !== '') return obj.page4.pension;
-  }
-
-  const getRaw = (target: any, p: string) => {
-    const parts = p.replace(/\[(\w+)\]/g, '.$1').split('.');
-    let current = target;
-    for (const part of parts) {
-      if (current == null) return '';
-      current = current[part];
-    }
-    return current ?? '';
-  };
-
-  // Special intelligent handling for family head in page 6
-  if (path === 'page6.family_head' || path === 'page6.head_name') {
-    const rawHead = getRaw(obj, 'page6.family_head') || getRaw(obj, 'page6.head_name');
-    if (rawHead) return rawHead;
-    const computedHead = getHeadOfHouseholdName(obj);
-    if (computedHead) return computedHead;
-  }
-
-  const directVal = getRaw(obj, path);
-  if (directVal !== '' && directVal !== undefined) return directVal;
-
-  // Check aliases
-  const alts = BINDING_ALIASES[path];
-  if (alts) {
-    for (const alt of alts) {
-      const altVal = getRaw(obj, alt);
-      if (altVal !== '' && altVal !== undefined) return altVal;
-    }
-  }
-
-  // Check Date decomposition
-  if (path === 'page1.day' || path === 'page1.month' || path === 'page1.year') {
-    const studyDate = String(obj?.page1?.study_date || '').trim();
-    if (studyDate) {
-      const parts = studyDate.replace(/-/g, '/').split('/');
-      if (parts.length === 3) {
-        const [p0, p1, p2] = parts;
-        const [y, m, d] = p0.length === 4 ? [p0, p1, p2] : [p2, p1, p0];
-        if (path === 'page1.day') return d;
-        if (path === 'page1.month') return m;
-        if (path === 'page1.year') return y;
-      }
-    }
-  }
-
-  if (path.startsWith('page6.from_date_')) {
-    const fromDate = String(obj?.page6?.from_date || '').trim();
-    if (fromDate) {
-      const parts = fromDate.replace(/-/g, '/').split('/');
-      if (parts.length === 3) {
-        const [p0, p1, p2] = parts;
-        const [y, m, d] = p0.length === 4 ? [p0, p1, p2] : [p2, p1, p0];
-        if (path === 'page6.from_date_day') return d;
-        if (path === 'page6.from_date_month') return m;
-        if (path === 'page6.from_date_year') return y;
-      }
-    }
-  }
-
-  if (path.startsWith('page6.to_date_')) {
-    const toDate = String(obj?.page6?.to_date || '').trim();
-    if (toDate) {
-      const parts = toDate.replace(/-/g, '/').split('/');
-      if (parts.length === 3) {
-        const [p0, p1, p2] = parts;
-        const [y, m, d] = p0.length === 4 ? [p0, p1, p2] : [p2, p1, p0];
-        if (path === 'page6.to_date_day') return d;
-        if (path === 'page6.to_date_month') return m;
-        if (path === 'page6.to_date_year') return y;
-      }
-    }
-  }
-
-  // Page 3 other members alias (checks other_persons, family_other_members, and other_members)
-  const otherMemMatch = path.match(/page3\.(?:family_other_members|other_members)\[(\d+)\]\.(.*)/);
-  if (otherMemMatch) {
-    const idx = parseInt(otherMemMatch[1], 10);
-    const subKey = otherMemMatch[2];
-
-    // Check direct array first
-    const fom = obj?.page3?.family_other_members?.[idx];
-    if (fom && fom[subKey] !== undefined && fom[subKey] !== '') return fom[subKey];
-
-    const om = obj?.page3?.other_members?.[idx];
-    if (om && om[subKey] !== undefined && om[subKey] !== '') return om[subKey];
-
-    const otherPersons = obj?.page3?.other_persons || [];
-    const item = (Array.isArray(otherPersons) && idx - 1 >= 0 && idx - 1 < otherPersons.length)
-      ? otherPersons[idx - 1]
-      : Array.isArray(otherPersons)
-      ? otherPersons.find((p: any) => String(p?.id) === String(idx))
-      : undefined;
-
-    if (item) {
-      if (subKey === 'name') return item.name || '';
-      if (subKey === 'national_id' || subKey === 'nid') return item.national_id || '';
-      if (subKey === 'relavent' || subKey === 'kinship') return item.kinship || item.relavent || '';
-      if (subKey === 'Status' || subKey === 'social_status') return item.social_status || item.Status || '';
-      if (subKey === 'sYear' || subKey === 'education_job') return item.education_job || item.sYear || '';
-      if (subKey === 'income') return item.income || '';
-      if (subKey === 'confession_father') return item.confession_father || '';
-    }
-  }
-
-  return '';
-}
-
-/**
- * High-performance immutable nested setting using structural sharing.
- * Avoids cloning huge base64 images on every keystroke, reducing update time from 80ms to <0.05ms!
- */
-function setDeepValueImmutable(target: any, parts: string[], idx: number, value: any): any {
-  if (idx >= parts.length) return value;
-  const key = parts[idx];
-  const isNextIndex = idx + 1 < parts.length && /^\d+$/.test(parts[idx + 1]);
-
-  let currentSub = target != null ? target[key] : undefined;
-  if (currentSub == null || typeof currentSub !== 'object') {
-    currentSub = isNextIndex ? [] : {};
-  }
-
-  const updatedSub = setDeepValueImmutable(currentSub, parts, idx + 1, value);
-
-  if (Array.isArray(target)) {
-    const copy = [...target];
-    const num = parseInt(key, 10);
-    copy[num] = updatedSub;
-    return copy;
-  } else {
-    return {
-      ...(target || {}),
-      [key]: updatedSub
-    };
-  }
-}
-
-// Utility: Set value by path safely returning an updated clone and updating aliases
-function setValueByPath(obj: any, path: string, value: any): any {
-  const parts = path.replace(/\[/g, '.').replace(/\]/g, '').split('.').filter(Boolean);
-  let newObj = setDeepValueImmutable(obj || {}, parts, 0, value);
-
-  // Special Page 3 other members bidirectional sync
-  const otherMemMatch = path.match(/page3\.(?:family_other_members|other_members)\[(\d+)\]\.(.*)/);
-  if (otherMemMatch) {
-    const rowIdx = parseInt(otherMemMatch[1], 10); // 1-indexed: 1, 2, 3, 4
-    const subKey = otherMemMatch[2];
-    const arrayIdx = rowIdx - 1; // 0-indexed: 0, 1, 2, 3
-
-    let mappedProp = subKey;
-    if (subKey === 'relavent') mappedProp = 'kinship';
-    if (subKey === 'Status') mappedProp = 'social_status';
-    if (subKey === 'sYear') mappedProp = 'education_job';
-
-    // Update in other_persons
-    newObj = setDeepValueImmutable(newObj, ['page3', 'other_persons', String(arrayIdx), mappedProp], 0, value);
-    if (!newObj?.page3?.other_persons?.[arrayIdx]?.id) {
-      newObj = setDeepValueImmutable(newObj, ['page3', 'other_persons', String(arrayIdx), 'id'], 0, String(rowIdx));
-    }
-    // Also mirror to both family_other_members and other_members
-    newObj = setDeepValueImmutable(newObj, ['page3', 'family_other_members', String(rowIdx), subKey], 0, value);
-    newObj = setDeepValueImmutable(newObj, ['page3', 'other_members', String(rowIdx), subKey], 0, value);
-  }
-
-  // Special Page 4 Pension sync
-  if (path === 'الدخل الشهري - معاش') {
-    newObj = setDeepValueImmutable(newObj, ['page4', 'income', 'pension'], 0, value);
-    newObj = setDeepValueImmutable(newObj, ['page4', 'pension'], 0, value);
-  }
-
-  // Ensure church_aid item has an id
-  const aidMatch = path.match(/page4\.church_aid\[(\d+)\]/);
-  if (aidMatch) {
-    const aidIdx = parseInt(aidMatch[1], 10);
-    if (!newObj?.page4?.church_aid?.[aidIdx]?.id) {
-      newObj = setDeepValueImmutable(newObj, ['page4', 'church_aid', String(aidIdx), 'id'], 0, String(aidIdx + 1));
-    }
-  }
-
-  // Synchronize aliases so forms and canvas stay in lockstep
-  const alts = BINDING_ALIASES[path];
-  if (alts) {
-    for (const alt of alts) {
-      const altParts = alt.replace(/\[/g, '.').replace(/\]/g, '').split('.').filter(Boolean);
-      newObj = setDeepValueImmutable(newObj, altParts, 0, value);
-    }
-  }
-
-  return newObj;
-}
+// Field reading/writing and change rules live in utils/fieldBindings.ts
 
 // =========================================================================
 // PIXEL-PERFECT SMART AUTO-FIT FONT SIZING ENGINE
@@ -407,6 +148,49 @@ function calculatePixelPerfectFontSize(
   return Math.round(finalSize * 10) / 10;
 }
 
+// Field components re-render only when something they display actually changes.
+// Call sites pass fresh inline `style` objects every render, so styles are compared shallowly;
+// every other prop (including `onChange`, which callers keep referentially stable) by identity.
+function shallowEqualStyle(a?: React.CSSProperties, b?: React.CSSProperties): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const aKeys = Object.keys(a) as (keyof React.CSSProperties)[];
+  if (aKeys.length !== Object.keys(b).length) return false;
+  for (const k of aKeys) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+
+function fieldPropsAreEqual<P extends { style?: React.CSSProperties }>(prev: P, next: P): boolean {
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)]) as Set<keyof P>;
+  for (const k of keys) {
+    if (k === 'style') {
+      if (!shallowEqualStyle(prev.style, next.style)) return false;
+    } else if (prev[k] !== next[k]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Move focus to the next/previous editable field on the page (Enter / Shift+Enter),
+// in the page's field order (the same order as Tab: e.g. all husband fields, then the wife's).
+function focusAdjacentField(current: HTMLElement, backwards: boolean) {
+  const page = current.closest('[data-document-page]');
+  if (!page) return;
+  const fields = Array.from(
+    page.querySelectorAll<HTMLElement>('input:not([type=checkbox]):not([readonly]):not([disabled]), select:not([disabled]), textarea:not([disabled])')
+  ).filter((el) => el.offsetParent !== null);
+  const idx = fields.indexOf(current);
+  const target = fields[idx + (backwards ? -1 : 1)];
+  if (target) {
+    target.focus();
+    if (target instanceof HTMLInputElement) target.select();
+    target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+}
+
 interface AutoFitTextInputProps {
   id?: string;
   title?: string;
@@ -473,6 +257,11 @@ const AutoFitTextInput = React.memo<AutoFitTextInputProps>(({
   }, [isDigitsOnly, isNumeric]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      focusAdjacentField(e.currentTarget, e.shiftKey);
+      return;
+    }
     if (readOnly) return;
     if (isDigitsOnly || isNumeric) {
       // Allow navigation and shortcut keys
@@ -575,7 +364,7 @@ const AutoFitTextInput = React.memo<AutoFitTextInputProps>(({
       }}
     />
   );
-});
+}, fieldPropsAreEqual);
 
 // =========================================================================
 // AUTO-FIT TEXTAREA
@@ -653,7 +442,7 @@ const AutoFitTextarea = React.memo<AutoFitTextareaProps>(({
       }}
     />
   );
-});
+}, fieldPropsAreEqual);
 
 export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps> = ({
   page,
@@ -683,8 +472,8 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
     const husbandAbsent = isHusbandAbsent(data.page2?.husband);
     const wifeAbsent = isWifeAbsent(data.page2?.wife);
     const baseTotal = calculatePage2Salaries(data);
-    const projectsAndPensionTotal = microProjectsSum + pensionVal + familyMembersIncome;
-    const relativesTotal = relativesAid;
+    const projectsAndPensionTotal = microProjectsSum + pensionVal;
+    const relativesTotal = relativesAid + familyMembersIncome;
     const husbandStatusLabel = getHusbandStatusLabel(data.page2?.husband);
     const wifeStatusLabel = getWifeStatusLabel(data.page2?.wife);
 
@@ -720,116 +509,40 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
   }, [highlightedFieldId, page]);
 
   const handleFieldChange = (binding: string, val: any) => {
-    // If church name is locked, prevent modifying page1.church_name
-    if (lockedChurchName && (binding === 'page1.church_name' || binding === 'Page1.churchName')) {
-      return;
-    }
-    let updated = setValueByPath(data, binding, val);
-
-    // Intelligent auto-sync between Spouse Status and Name
-    if (binding === 'page2.husband.name') {
-      const nameStr = String(val || '').trim();
-      if (nameStr.includes('متوفي') || nameStr.includes('المرحوم')) {
-        if (updated.page2?.husband?.status !== 'deceased') {
-          updated = setValueByPath(updated, 'page2.husband.status', 'deceased');
-        }
-      }
-    } else if (binding === 'page2.wife.name') {
-      const nameStr = String(val || '').trim();
-      if (nameStr.includes('متوفية') || nameStr.includes('متوفي') || nameStr.includes('المرحومة')) {
-        if (updated.page2?.wife?.status !== 'deceased') {
-          updated = setValueByPath(updated, 'page2.wife.status', 'deceased');
-        }
-      }
-    } else if (binding === 'page2.husband.status') {
-      if (val === 'deceased') {
-        const currentName = String(data.page2?.husband?.name || '').trim();
-        if (!currentName) {
-          updated = setValueByPath(updated, 'page2.husband.name', 'متوفي');
-        }
-      } else if (val === 'present') {
-        const currentName = String(data.page2?.husband?.name || '').trim();
-        if (currentName === 'متوفي') {
-          updated = setValueByPath(updated, 'page2.husband.name', '');
-        }
-      }
-    } else if (binding === 'page2.wife.status') {
-      if (val === 'deceased') {
-        const currentName = String(data.page2?.wife?.name || '').trim();
-        if (!currentName) {
-          updated = setValueByPath(updated, 'page2.wife.name', 'متوفية');
-        }
-      } else if (val === 'present') {
-        const currentName = String(data.page2?.wife?.name || '').trim();
-        if (currentName === 'متوفية' || currentName === 'متوفي') {
-          updated = setValueByPath(updated, 'page2.wife.name', '');
-        }
-      }
-    }
-
-    // 2. Propagate Head of Household to Page 6 when spouse info changes
-    if (
-      binding.startsWith('page2.husband') ||
-      binding.startsWith('page2.wife')
-    ) {
-      const computedHead = getHeadOfHouseholdName(updated);
-      if (computedHead && updated.page6) {
-        updated = {
-          ...updated,
-          page6: {
-            ...updated.page6,
-            family_head: computedHead
-          }
-        };
-      }
-    }
-
-    // 3. Assemble Date strings for Page 1 and Page 6
-    if (binding === 'page1.day' || binding === 'page1.month' || binding === 'page1.year') {
-      const d = updated.page1?.day || '';
-      const m = updated.page1?.month || '';
-      const y = updated.page1?.year || '';
-      if (d || m || y) {
-        updated = setValueByPath(updated, 'page1.study_date', `${y}-${m}-${d}`);
-      }
-    }
-    if (binding.startsWith('page6.from_date_')) {
-      const d = updated.page6?.from_date_day || '';
-      const m = updated.page6?.from_date_month || '';
-      const y = updated.page6?.from_date_year || '';
-      if (d || m || y) {
-        updated = setValueByPath(updated, 'page6.from_date', `${y}-${m}-${d}`);
-      }
-    }
-    if (binding.startsWith('page6.to_date_')) {
-      const d = updated.page6?.to_date_day || '';
-      const m = updated.page6?.to_date_month || '';
-      const y = updated.page6?.to_date_year || '';
-      if (d || m || y) {
-        updated = setValueByPath(updated, 'page6.to_date', `${y}-${m}-${d}`);
-      }
-    }
-
-    // 4. Financial Calculations for Page 4
-    const isPage4Related =
-      binding.startsWith('page4') ||
-      binding.startsWith('الدخل الشهري') ||
-      binding.includes('salary') ||
-      binding.includes('family_members') ||
-      binding.includes('other_persons') ||
-      binding.includes('family_other_members') ||
-      binding.includes('other_members');
-
-    if (isPage4Related && updated.page4) {
-      updated = {
-        ...updated,
-        page4: recalculatePage4Totals(updated.page4, updated, binding)
-      };
-    }
-    onChange(updated);
+    const updated = applyFieldChange(data, binding, val, { lockedChurchName });
+    if (updated) onChange(updated);
   };
 
-  const handleImageFileSelect = (slotIdx: number, file: File, extraPageIndex: number) => {
+  // Stable per-binding change handlers. Each one always calls the latest handler (and so
+  // reads the latest data), while memoized fields keep the same function between renders
+  // and skip re-rendering when their own value did not change.
+  const latestHandlersRef = useRef<{
+    field: (binding: string, val: any) => void;
+    ledger: ((binding: string, val: any) => void) | null;
+  }>({ field: handleFieldChange, ledger: null });
+  latestHandlersRef.current.field = handleFieldChange;
+  const handlerCacheRef = useRef(new Map<string, (val: any) => void>());
+
+  const getFieldHandler = (binding: string) => {
+    let handler = handlerCacheRef.current.get(binding);
+    if (!handler) {
+      handler = (val: any) => latestHandlersRef.current.field(binding, val);
+      handlerCacheRef.current.set(binding, handler);
+    }
+    return handler;
+  };
+
+  const getLedgerHandler = (binding: string) => {
+    const key = `ledger:${binding}`;
+    let handler = handlerCacheRef.current.get(key);
+    if (!handler) {
+      handler = (val: any) => latestHandlersRef.current.ledger?.(binding, val);
+      handlerCacheRef.current.set(key, handler);
+    }
+    return handler;
+  };
+
+  const handleImageFileSelect =(slotIdx: number, file: File, extraPageIndex: number) => {
     if (file && file.type.startsWith('image/')) {
       const reader = new FileReader();
       reader.onload = (ev) => {
@@ -1004,16 +717,17 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
         };
         onChange({ extra_pages: currentExtras });
       };
+      latestHandlersRef.current.ledger = handleLedgerFieldChange;
 
       return (
         <div
           dir="rtl"
-          className="relative bg-white shadow-2xl transition-transform duration-100 origin-top select-none font-['IBM_Plex_Sans_Arabic']"
+          data-document-page
+          className="relative bg-white shadow-2xl select-none font-['IBM_Plex_Sans_Arabic']"
           style={{
             width: '820px',
             minHeight: '1160px',
-            transform: `scale(${scale})`,
-            marginBottom: `${(scale - 1) * 1160}px`
+            zoom: scale
           }}
         >
           {/* Top Banner indicating duplicated ledger */}
@@ -1064,7 +778,7 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
                     id={`extra-ledger-${field.id}`}
                     placeholder={field.placeholder || ''}
                     value={String(val || '')}
-                    onChange={(newVal) => handleLedgerFieldChange(field.binding, newVal)}
+                    onChange={getLedgerHandler(field.binding)}
                     boxWidthPct={rect.width}
                     boxHeightPct={rect.height}
                     isNumeric={field.type === 'number' || field.binding.endsWith('.amount')}
@@ -1094,12 +808,12 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
       return (
         <div
           dir="rtl"
-          className="relative bg-white shadow-2xl transition-transform duration-100 origin-top select-none font-['IBM_Plex_Sans_Arabic'] rounded-sm border border-slate-200"
+          data-document-page
+          className="relative bg-white shadow-2xl select-none font-['IBM_Plex_Sans_Arabic'] rounded-sm border border-slate-200"
           style={{
             width: '820px',
             minHeight: '1160px',
-            transform: `scale(${scale})`,
-            marginBottom: `${(scale - 1) * 1160}px`
+            zoom: scale
           }}
         >
           {/* Header Banner */}
@@ -1224,12 +938,12 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
       return (
         <div
           dir="rtl"
-          className="relative bg-white shadow-2xl transition-transform duration-100 origin-top select-none font-['IBM_Plex_Sans_Arabic'] rounded-sm border border-slate-200"
+          data-document-page
+          className="relative bg-white shadow-2xl select-none font-['IBM_Plex_Sans_Arabic'] rounded-sm border border-slate-200"
           style={{
             width: '1160px',
             minHeight: '820px',
-            transform: `scale(${scale})`,
-            marginBottom: `${(scale - 1) * 820}px`
+            zoom: scale
           }}
         >
           {/* Header Banner */}
@@ -1368,12 +1082,12 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
   return (
     <div
       dir="rtl"
-      className="relative bg-white shadow-2xl transition-transform duration-100 origin-top select-none font-['IBM_Plex_Sans_Arabic']"
+      data-document-page
+      className="relative bg-white shadow-2xl select-none font-['IBM_Plex_Sans_Arabic']"
       style={{
         width: '820px',
         minHeight: '1160px',
-        transform: `scale(${scale})`,
-        marginBottom: `${(scale - 1) * 1160}px`
+        zoom: scale
       }}
     >
       {/* 300 DPI Original Template Image */}
@@ -1723,7 +1437,7 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
                 <AutoFitTextarea
                   placeholder={field.placeholder || ''}
                   value={String(val || '')}
-                  onChange={(newVal) => handleFieldChange(field.binding, newVal)}
+                  onChange={getFieldHandler(field.binding)}
                   boxWidthPct={rect.width}
                   boxHeightPct={rect.height}
                   fontSizePreference={style.fontSize}
@@ -1965,11 +1679,13 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
               : isSideProject && !rawStr && projectsAndPensionTotal > 0
               ? [
                   microProjectsSum > 0 ? `مشروعات (${microProjectsSum})` : '',
-                  pensionVal > 0 ? `معاش (${pensionVal})` : '',
-                  familyMembersIncome > 0 ? `دخل الأسرة (${familyMembersIncome})` : ''
+                  pensionVal > 0 ? `معاش (${pensionVal})` : ''
                 ].filter(Boolean).join(' + ')
               : isRelativesAid && !rawStr && relativesTotal > 0
-              ? `أقارب: ${relativesAid}`
+              ? [
+                  familyMembersIncome > 0 ? `دخل الأبناء (${familyMembersIncome})` : '',
+                  relativesAid > 0 ? `أحد الأقارب (${relativesAid})` : ''
+                ].filter(Boolean).join(' + ')
               : (field.placeholder || '');
 
           return (
@@ -2007,7 +1723,7 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
                 maxLength={isNationalId ? 14 : undefined}
                 placeholder={effectivePlaceholder}
                 value={rawStr}
-                onChange={(newVal) => handleFieldChange(field.binding, newVal)}
+                onChange={getFieldHandler(field.binding)}
                 boxWidthPct={rect.width}
                 boxHeightPct={rect.height}
                 isBold={Boolean(style.isBold || isPage4Total || isPage4TableNumber)}

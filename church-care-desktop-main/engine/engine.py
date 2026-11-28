@@ -573,6 +573,41 @@ def safe_float(val: Any, default: float = 0.0) -> float:
             return default
     return default
 
+def family_members_income_py(p3_obj: Any) -> float:
+    """Income of children (family_members) plus other residents, counting each resident once.
+
+    Other residents are stored twice: `other_members` keyed by row number (what the app edits)
+    and the compact `other_persons` list. The row entry wins; other_persons only fills gaps.
+    Mirrors calculateFamilyMembersIncome() in src/utils/page4Calculations.ts.
+    """
+    if not isinstance(p3_obj, dict):
+        return 0.0
+    total = 0.0
+    for m in p3_obj.get("family_members", []) or []:
+        if isinstance(m, dict):
+            total += safe_float(m.get("income"))
+
+    resident_income: Dict[str, float] = {}
+    other_members = p3_obj.get("other_members")
+    if isinstance(other_members, list):
+        om_items = list(enumerate(other_members))
+    elif isinstance(other_members, dict):
+        om_items = list(other_members.items())
+    else:
+        om_items = []
+    for row_key, om in om_items:
+        if isinstance(om, dict) and "income" in om:
+            resident_income[str(row_key)] = safe_float(om.get("income"))
+
+    for idx, op in enumerate(p3_obj.get("other_persons", []) or []):
+        if not isinstance(op, dict):
+            continue
+        row_key = str(op.get("id") if op.get("id") is not None else idx + 1)
+        if row_key not in resident_income:
+            resident_income[row_key] = safe_float(op.get("income"))
+
+    return total + sum(resident_income.values())
+
 def resolve_field_value(data: Dict[str, Any], binding: str, field_id: str = "") -> Any:
     if not binding:
         return ""
@@ -793,19 +828,7 @@ def resolve_field_value(data: Dict[str, Any], binding: str, field_id: str = "") 
                     proj_tot += safe_float(data.get(k))
                     break
 
-        fam_inc = 0.0
-        p3_obj = data.get("page3", {}) if isinstance(data, dict) else {}
-        for m in p3_obj.get("family_members", []):
-            if isinstance(m, dict):
-                fam_inc += safe_float(m.get("income"))
-        for op in p3_obj.get("other_persons", []):
-            if isinstance(op, dict):
-                fam_inc += safe_float(op.get("income"))
-        for om in p3_obj.get("other_members", []):
-            if isinstance(om, dict):
-                fam_inc += safe_float(om.get("income"))
-
-        comb = proj_tot + p_val + fam_inc
+        comb = proj_tot + p_val
         return f"{comb:.0f}" if comb > 0 else ""
 
     if binding in ("page4.income.relatives_aid",):
@@ -813,7 +836,11 @@ def resolve_field_value(data: Dict[str, Any], binding: str, field_id: str = "") 
         if explicit_val not in (None, ""):
             return str(explicit_val)
         r_val = safe_float(data.get("الدخل الشهري - مساعدات احد الافراد") or data.get("الدخل الشهري - مساعدات أحد الأفراد"))
-        return f"{r_val:.0f}" if r_val > 0 else ""
+        p3_obj = data.get("page3", {}) if isinstance(data, dict) else {}
+        fam_inc = family_members_income_py(p3_obj)
+
+        comb = r_val + fam_inc
+        return f"{comb:.0f}" if comb > 0 else ""
 
     # Page 4 Total Income
     if binding in ("page4.income.total_income",):
@@ -858,22 +885,12 @@ def resolve_field_value(data: Dict[str, Any], binding: str, field_id: str = "") 
                                 if pk in data and data.get(pk) not in (None, ""):
                                     proj_tot += safe_float(data.get(pk))
                                     break
-                        fam_inc = 0.0
-                        p3_obj = data.get("page3", {}) if isinstance(data, dict) else {}
-                        for m in p3_obj.get("family_members", []):
-                            if isinstance(m, dict):
-                                fam_inc += safe_float(m.get("income"))
-                        for op in p3_obj.get("other_persons", []):
-                            if isinstance(op, dict):
-                                fam_inc += safe_float(op.get("income"))
-                        for om in p3_obj.get("other_members", []):
-                            if isinstance(om, dict):
-                                fam_inc += safe_float(om.get("income"))
-
-                        raw_k_val = (proj_tot + p_val + fam_inc) if (proj_tot + p_val + fam_inc) > 0 else ""
+                        raw_k_val = (proj_tot + p_val) if (proj_tot + p_val) > 0 else ""
                     elif k == "relatives_aid":
                         r_val = safe_float(data.get("الدخل الشهري - مساعدات احد الافراد") or data.get("الدخل الشهري - مساعدات أحد الأفراد"))
-                        raw_k_val = r_val if r_val > 0 else ""
+                        p3_obj = data.get("page3", {}) if isinstance(data, dict) else {}
+                        fam_inc = family_members_income_py(p3_obj)
+                        raw_k_val = (r_val + fam_inc) if (r_val + fam_inc) > 0 else ""
                 tot += safe_float(raw_k_val)
             except Exception:
                 pass
@@ -964,24 +981,20 @@ class PDFCareReportEngine:
         if not os.path.exists(self.template_pdf_path):
             raise FileNotFoundError(f"Template PDF not found at {self.template_pdf_path}")
         
-    def generate(
+    def _render_case_to_document(
         self,
         data: Dict[str, Any],
-        output_path: str,
         layout: Optional[Dict[str, Any]] = None
-    ) -> Dict[str, Any]:
+    ) -> pymupdf.Document:
         """
-        Loads the 6-page template, embeds fonts, stamps all text & images
-        according to the precise field layout coordinates, and saves a
-        print-ready consolidated A4 PDF.
+        Populates a single case study into a 6+ page pymupdf.Document in memory,
+        flattening widgets, inserting fonts, and stamping fields & extra pages.
         """
         doc = pymupdf.open(self.template_pdf_path)
         if len(doc) < 6:
             raise ValueError(f"Template PDF must contain 6 pages, found {len(doc)}")
 
         # 1. Complete PDF Flattening: Strip all interactive form fields, widgets & annotations
-        # This permanently removes all blue highlight boxes, comboboxes, and InDesign form widgets.
-        sys.stderr.write("[engine] Flattening template: Removing all interactive form widgets & annotations...\n")
         for page in doc:
             for w in list(page.widgets()):
                 page.delete_widget(w)
@@ -994,7 +1007,7 @@ class PDFCareReportEngine:
         except Exception as e:
             sys.stderr.write(f"[engine] Notice on removing AcroForm catalog key: {e}\n")
 
-        # Embed Rubik on all pages (with IBMPlex aliases for backwards compatibility)
+        # Embed fonts on all pages
         for page in doc:
             if os.path.exists(REGULAR_FONT_PATH):
                 page.insert_font(fontname="RubikRegular", fontfile=REGULAR_FONT_PATH)
@@ -1007,32 +1020,34 @@ class PDFCareReportEngine:
         has_layout = bool(active_layout and any(active_layout.get(str(p)) or active_layout.get(p) for p in range(1, 7)))
 
         if has_layout:
-            sys.stderr.write("[engine] Populating all 6 base pages using dynamic layout coordinates...\n")
             for p in range(1, 7):
                 fields = active_layout.get(str(p)) or active_layout.get(p) or []
                 self._populate_page_with_layout(doc[p - 1], p, fields, data)
         else:
-            sys.stderr.write("[engine] No layout found; falling back to hardcoded coordinates...\n")
-            # Page 1: General Info & ID Cards
             self._populate_page_1(doc[0], data)
-            # Page 2: Husband & Wife Details, Housing & Ration Card
             self._populate_page_2(doc[1], data)
-            # Page 3: Family Members, Living Conditions & Medical
             self._populate_page_3(doc[2], data)
-            # Page 4: Church Aid & Income/Expense Matrix
             self._populate_page_4(doc[3], data)
-            # Page 5: Committee Decisions
             self._populate_page_5(doc[4], data)
-            # Page 6: Aid History Ledger & Signatures
             self._populate_page_6(doc[5], data)
 
         # Populate Extra Pages (Duplicated Ledger, ID Cards, Birth Certificates)
         extra_pages = data.get("extra_pages", [])
         if extra_pages:
-            sys.stderr.write(f"[engine] Appending {len(extra_pages)} dynamic extra pages...\n")
             self._populate_extra_pages(doc, extra_pages, data, active_layout)
 
-        # Save print-ready PDF
+        return doc
+
+    def generate(
+        self,
+        data: Dict[str, Any],
+        output_path: str,
+        layout: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        """
+        Loads template, stamps single case with 100% Arabic typography, and saves to output_path.
+        """
+        doc = self._render_case_to_document(data, layout)
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         doc.save(
             output_path,
@@ -1046,9 +1061,99 @@ class PDFCareReportEngine:
         return {
             "status": "success",
             "output_path": output_path,
+            "file_path": output_path,
             "pages": total_pages_count,
             "size_bytes": os.path.getsize(output_path)
         }
+
+    def batch_generate(
+        self,
+        items: list,
+        merged_file_path: Optional[str] = None,
+        layout: Optional[Dict[str, Any]] = None,
+        duplex_pad: bool = True
+    ) -> Dict[str, Any]:
+        """
+        Generates PDFs for multiple case studies in-memory in a single process.
+        Appends all pages into merged_file_path if provided, and saves individual files if specified.
+        If duplex_pad is True, ensures each case has an even page count for perfect double-sided printing.
+        """
+        master_doc = pymupdf.open() if merged_file_path else None
+        generated_files = []
+        active_layout = layout or load_default_layout()
+
+        for idx, item in enumerate(items):
+            if isinstance(item, str):
+                try:
+                    item = json.loads(item)
+                except Exception:
+                    continue
+            if not isinstance(item, dict):
+                continue
+
+            case_data = item.get("data") if "data" in item else item
+            out_path = item.get("output_path")
+
+            case_doc = self._render_case_to_document(case_data, active_layout)
+
+            # Save individual PDF if output_path specified
+            if out_path:
+                os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+                case_doc.save(out_path, garbage=4, deflate=True, clean=True)
+                generated_files.append(out_path)
+
+            # Insert into master merged document for duplex printing
+            if master_doc is not None:
+                # Duplex padding: If case page count is odd, pad with a blank page
+                if duplex_pad and (len(case_doc) % 2 != 0):
+                    blank = case_doc.new_page(-1, 595.28, 841.89)
+                    blank.draw_rect(blank.rect, color=None, fill=(1, 1, 1))
+
+                master_doc.insert_pdf(case_doc)
+
+            case_doc.close()
+
+        total_pages = 0
+        if master_doc is not None and merged_file_path:
+            os.makedirs(os.path.dirname(os.path.abspath(merged_file_path)), exist_ok=True)
+            master_doc.save(merged_file_path, garbage=4, deflate=True, clean=True)
+            total_pages = len(master_doc)
+            master_doc.close()
+
+        return {
+            "status": "success",
+            "total_cases": len(items),
+            "total_pages": total_pages,
+            "merged_file_path": merged_file_path,
+            "file_path": merged_file_path or (generated_files[0] if generated_files else ""),
+            "generated_files": generated_files
+        }
+
+    def merge_pdfs(self, input_paths: list, output_path: str, duplex_pad: bool = True) -> Dict[str, Any]:
+        """
+        Merges existing PDF documents into a single print-ready PDF using PyMuPDF.
+        """
+        master_doc = pymupdf.open()
+        for p in input_paths:
+            if os.path.exists(p):
+                src = pymupdf.open(p)
+                if duplex_pad and (len(src) % 2 != 0):
+                    blank = src.new_page(-1, 595.28, 841.89)
+                    blank.draw_rect(blank.rect, color=None, fill=(1, 1, 1))
+                master_doc.insert_pdf(src)
+                src.close()
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        master_doc.save(output_path, garbage=4, deflate=True, clean=True)
+        total_pages = len(master_doc)
+        master_doc.close()
+        return {
+            "status": "success",
+            "merged_file_path": output_path,
+            "file_path": output_path,
+            "total_pages": total_pages,
+            "size_bytes": os.path.getsize(output_path)
+        }
+
 
     # -------------------------------------------------------------------------
     # DYNAMIC LAYOUT-DRIVEN POPULATOR (Pixel-Perfect Field Stamping)
@@ -1424,11 +1529,12 @@ class PDFCareReportEngine:
         active_layout: Optional[Dict[str, Any]]
     ) -> None:
         p1 = case_data.get("page1", {})
-        study_id = p1.get("church_study_id") or "784/2026"
-        church_name = p1.get("church_name") or case_data.get("Page1", {}).get("churchName") or "كنيسة الشهيد العظيم أبي سيفين والقديسة دميانة - القلج"
+        # Never print sample/demo values on a real family's pages: missing data stays blank.
+        study_id = p1.get("church_study_id") or ""
+        church_name = p1.get("church_name") or case_data.get("Page1", {}).get("churchName") or ""
         p6 = case_data.get("page6", {})
         p2 = case_data.get("page2", {})
-        family_head = p6.get("family_head") or get_head_of_household_name_py(case_data) or "مينا حنا الله جرجس"
+        family_head = p6.get("family_head") or get_head_of_household_name_py(case_data) or ""
 
         for idx, ep in enumerate(extra_pages):
             if not isinstance(ep, dict):
@@ -1497,10 +1603,11 @@ class PDFCareReportEngine:
                 draw_arabic_text(new_page, pymupdf.Point(559.28, 30), church_title, fontsize=9.5, fontname="IBMPlexBold", color=(0.55, 0.35, 0.05), align=2)
                 draw_arabic_text(new_page, pymupdf.Point(559.28, 46), "خدمة أخوة الرب - صور بطاقات الرقم القومي", fontsize=13, fontname="IBMPlexBold", color=(0.1, 0.1, 0.1), align=2)
 
-                header_meta = f"رقم البحث: #{study_id}"
+                header_meta = f"رقم البحث: #{study_id}" if study_id else ""
                 if family_head:
-                    header_meta += f"   |   رب الأسرة: {family_head}"
-                draw_arabic_text(new_page, pymupdf.Point(36, 46), header_meta, fontsize=9.0, fontname="IBMPlexRegular", color=(0.35, 0.4, 0.45), align=0)
+                    header_meta = f"{header_meta}   |   رب الأسرة: {family_head}" if header_meta else f"رب الأسرة: {family_head}"
+                if header_meta:
+                    draw_arabic_text(new_page, pymupdf.Point(36, 46), header_meta, fontsize=9.0, fontname="IBMPlexRegular", color=(0.35, 0.4, 0.45), align=0)
 
                 # Divider
                 new_page.draw_line(pymupdf.Point(36, 54), pymupdf.Point(559.28, 54), color=(0.82, 0.85, 0.88), width=0.8)
@@ -1649,31 +1756,84 @@ def run_stdio_rpc():
                     "id": req_id,
                     "result": {"status": "pong", "engine": "PyMuPDF-Arabic-Sidecar"}
                 }
-            elif method == "generate_pdf":
+            elif method in ("generate_pdf", "generate") or (method is None and "output_path" in req and "data" in req):
+                p = params if method else req
                 if engine is None:
-                    engine = PDFCareReportEngine(params.get("template_path"))
+                    engine = PDFCareReportEngine(p.get("template_path"))
                 
-                output_path = params.get("output_path")
+                output_path = p.get("output_path")
                 if not output_path:
                     raise ValueError("Missing 'output_path' parameter in generate_pdf request")
                 
-                data = params.get("data", {})
-                layout = params.get("layout")
-                # Optional overrides for ID card images directly in params
-                if "husband_id_image" in params:
-                    data["husband_id_image"] = params["husband_id_image"]
-                if "husband_id_back_image" in params:
-                    data["husband_id_back_image"] = params["husband_id_back_image"]
-                if "wife_id_image" in params:
-                    data["wife_id_image"] = params["wife_id_image"]
-                if "wife_id_back_image" in params:
-                    data["wife_id_back_image"] = params["wife_id_back_image"]
+                data = p.get("data", {})
+                layout = p.get("layout")
+                if "husband_id_image" in p:
+                    data["husband_id_image"] = p["husband_id_image"]
+                if "husband_id_back_image" in p:
+                    data["husband_id_back_image"] = p["husband_id_back_image"]
+                if "wife_id_image" in p:
+                    data["wife_id_image"] = p["wife_id_image"]
+                if "wife_id_back_image" in p:
+                    data["wife_id_back_image"] = p["wife_id_back_image"]
 
                 result = engine.generate(data, output_path, layout=layout)
                 response = {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": result
+                    "result": result,
+                    "status": "success",
+                    "file_path": output_path,
+                    "output_path": output_path
+                }
+            elif method in ("batch_export", "batch_generate") or (method is None and ("items" in req or "cases_payloads" in req)):
+                p = params if method else req
+                if engine is None:
+                    engine = PDFCareReportEngine(p.get("template_path"))
+                
+                raw_items = p.get("items") or p.get("cases_payloads") or []
+                merged_file_path = p.get("merged_file_path") or p.get("mergedFilePath")
+                layout = p.get("layout")
+                duplex_pad = p.get("duplex_pad", True)
+                
+                items = []
+                for it in raw_items:
+                    if isinstance(it, str):
+                        try:
+                            items.append(json.loads(it))
+                        except Exception:
+                            continue
+                    elif isinstance(it, dict):
+                        items.append(it)
+
+                result = engine.batch_generate(items, merged_file_path=merged_file_path, layout=layout, duplex_pad=duplex_pad)
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": result,
+                    "status": "success",
+                    "file_path": merged_file_path or (result.get("generated_files", [""])[0] if result.get("generated_files") else ""),
+                    "merged_file_path": merged_file_path,
+                    "total_cases": len(items)
+                }
+            elif method == "merge_pdfs" or (method is None and ("input_paths" in req or "inputPaths" in req)):
+                p = params if method else req
+                if engine is None:
+                    engine = PDFCareReportEngine(p.get("template_path"))
+                
+                input_paths = p.get("input_paths") or p.get("inputPaths") or []
+                output_path = p.get("output_path") or p.get("outputPath")
+                if not output_path:
+                    raise ValueError("Missing 'output_path' parameter in merge_pdfs request")
+                
+                duplex_pad = p.get("duplex_pad", True)
+                result = engine.merge_pdfs(input_paths, output_path, duplex_pad=duplex_pad)
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": result,
+                    "status": "success",
+                    "file_path": output_path,
+                    "merged_file_path": output_path
                 }
             else:
                 response = {

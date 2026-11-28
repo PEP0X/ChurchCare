@@ -87,7 +87,42 @@ pub fn create_check_stream(x0: f32, y0: f32, x1: f32, y1: f32, ctx: &StampingCon
     create_text_stream("✔", x0, y0, x1, y1, true, 12.0, 1, ctx)
 }
 
-/// Embeds an image as a PDF Image XObject and returns its ObjectId and resource name
+/// Fast parser to extract width and height from JPEG bytes without full image decompression
+fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2;
+    while i + 9 < data.len() {
+        if data[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = data[i + 1];
+        if marker == 0xD9 || marker == 0xDA {
+            // End of image or Start of scan
+            break;
+        }
+        // Baseline & Progressive SOF markers
+        if (0xC0..=0xC3).contains(&marker) {
+            let h = ((data[i + 5] as u32) << 8) | (data[i + 6] as u32);
+            let w = ((data[i + 7] as u32) << 8) | (data[i + 8] as u32);
+            if w > 0 && h > 0 {
+                return Some((w, h));
+            }
+        }
+        if i + 3 < data.len() {
+            let len = ((data[i + 2] as usize) << 8) | (data[i + 3] as usize);
+            i += 2 + len;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// Embeds an image as a PDF Image XObject and returns its ObjectId and resource name.
+/// Utilizes zero-copy bypass for JPEG images, eliminating decompression/re-compression overhead.
 pub fn embed_image_xobject(
     doc: &mut Document,
     image_base64: &str,
@@ -106,18 +141,23 @@ pub fn embed_image_xobject(
         .decode(b64_clean.trim())
         .map_err(|e| format!("Base64 decode error: {}", e))?;
 
-    let dynamic_img = image::load_from_memory(&raw_bytes)
-        .map_err(|e| format!("Failed to decode image format: {}", e))?;
+    // ⚡ Fast path: If already a valid JPEG, bypass decompression & re-encoding entirely (0ms overhead)
+    let (width, height, final_jpeg_buf) = if let Some((w, h)) = parse_jpeg_dimensions(&raw_bytes) {
+        (w, h, raw_bytes)
+    } else {
+        let dynamic_img = image::load_from_memory(&raw_bytes)
+            .map_err(|e| format!("Failed to decode image format: {}", e))?;
 
-    let rgb_img = dynamic_img.to_rgb8();
-    let (width, height) = rgb_img.dimensions();
+        let (width, height) = (dynamic_img.width(), dynamic_img.height());
 
-    // Re-encode to high quality JPEG buffer to save PDF space
-    let mut jpeg_buf = Vec::new();
-    let mut cursor = Cursor::new(&mut jpeg_buf);
-    dynamic_img
-        .write_to(&mut cursor, image::ImageFormat::Jpeg)
-        .map_err(|e| format!("Failed to re-encode image to JPEG: {}", e))?;
+        let mut jpeg_buf = Vec::new();
+        let mut cursor = Cursor::new(&mut jpeg_buf);
+        dynamic_img
+            .write_to(&mut cursor, image::ImageFormat::Jpeg)
+            .map_err(|e| format!("Failed to re-encode image to JPEG: {}", e))?;
+
+        (width, height, jpeg_buf)
+    };
 
     let img_dict = dictionary! {
         "Type" => Object::Name(b"XObject".to_vec()),
@@ -127,10 +167,10 @@ pub fn embed_image_xobject(
         "ColorSpace" => Object::Name(b"DeviceRGB".to_vec()),
         "BitsPerComponent" => Object::Integer(8),
         "Filter" => Object::Name(b"DCTDecode".to_vec()), // Standard JPEG filter in PDF
-        "Length" => Object::Integer(jpeg_buf.len() as i64),
+        "Length" => Object::Integer(final_jpeg_buf.len() as i64),
     };
 
-    let img_stream = Stream::new(img_dict, jpeg_buf);
+    let img_stream = Stream::new(img_dict, final_jpeg_buf);
     let img_id = doc.add_object(Object::Stream(img_stream));
     let resource_name = format!("Im{}", img_index);
 

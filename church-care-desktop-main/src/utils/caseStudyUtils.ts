@@ -203,6 +203,18 @@ export function getEffectiveWifeDisplayName(wife?: CaseStudyData["page2"]["wife"
  */
 export function getHeadOfHouseholdName(data?: Partial<CaseStudyData> | null): string {
   if (!data) return "";
+  const fromSpouses = getSpouseHeadOfHouseholdName(data);
+  if (fromSpouses) return fromSpouses;
+  if (data.page6?.family_head?.trim()) return data.page6.family_head.trim();
+  return "";
+}
+
+/**
+ * Head of household derived from the spouses on page 2 only (no fallback to page 6's own
+ * value). Used to decide whether page 6 still follows page 2 or was overridden by hand.
+ */
+export function getSpouseHeadOfHouseholdName(data?: Partial<CaseStudyData> | null): string {
+  if (!data) return "";
   const husband = data.page2?.husband;
   const wife = data.page2?.wife;
   const wifeName = wife?.name?.trim() || "";
@@ -234,7 +246,6 @@ export function getHeadOfHouseholdName(data?: Partial<CaseStudyData> | null): st
   // Fallback to whichever spouse has a name entered
   if (husbandName) return husbandName;
   if (wifeName) return wifeName;
-  if (data.page6?.family_head?.trim()) return data.page6.family_head.trim();
 
   return "";
 }
@@ -348,8 +359,11 @@ export function getCaseStudyFileName(
 ): string {
   const rawStudyId = data?.page1?.church_study_id?.trim();
   const headName = getHeadOfHouseholdName(data);
-  const cleanStudyId = rawStudyId ? rawStudyId.replace(/[\/\\:*?"<>|]/g, "_") : "";
-  const cleanHeadName = headName ? headName.replace(/[\/\\:*?"<>|]/g, "_") : "";
+  // Characters Windows forbids in file names, control characters, and trailing dots/spaces
+  const clean = (text: string) =>
+    text.replace(/[\/\\:*?"<>|\u0000-\u001f]/g, "_").replace(/\s+/g, " ").trim().replace(/[. ]+$/, "");
+  const cleanStudyId = rawStudyId ? clean(rawStudyId) : "";
+  const cleanHeadName = headName ? clean(headName) : "";
 
   const prefix = ext === "pdf" ? "بحث_أخوة_الرب" : "بحث_اخوة_الرب";
   const parts = [prefix, cleanStudyId, cleanHeadName].filter(Boolean);

@@ -6,71 +6,35 @@
  */
 
 const DB_NAME = "ChurchCareCaseStudyDB";
-const DB_VERSION = 1;
-const STORE_NAME = "active_case_session";
+const DB_VERSION = 2;
+export const STORE_NAME = "active_case_session";
+export const LIBRARY_STORE = "case_library";
+export const DRAFTS_STORE = "auto_recovery_drafts";
 const KEY = "latest_active_case";
 
-export async function saveSessionToIndexedDB(data: any): Promise<void> {
-  if (typeof window === "undefined" || !window.indexedDB) return;
+export function getChurchCareDB(): Promise<IDBDatabase | null> {
+  if (typeof window === "undefined" || !window.indexedDB) return Promise.resolve(null);
 
   return new Promise((resolve) => {
     try {
       const request = indexedDB.open(DB_NAME, DB_VERSION);
 
       request.onupgradeneeded = (e: any) => {
-        const db = e.target.result;
+        const db: IDBDatabase = e.target.result;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
           db.createObjectStore(STORE_NAME);
         }
-      };
-
-      request.onsuccess = (e: any) => {
-        const db = e.target.result;
-        try {
-          const tx = db.transaction(STORE_NAME, "readwrite");
-          const store = tx.objectStore(STORE_NAME);
-          store.put(data, KEY);
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-        } catch {
-          resolve();
+        if (!db.objectStoreNames.contains(LIBRARY_STORE)) {
+          const libStore = db.createObjectStore(LIBRARY_STORE, { keyPath: "id" });
+          libStore.createIndex("lastModified", "lastModified", { unique: false });
+          libStore.createIndex("isPinned", "isPinned", { unique: false });
+        }
+        if (!db.objectStoreNames.contains(DRAFTS_STORE)) {
+          db.createObjectStore(DRAFTS_STORE, { keyPath: "id" });
         }
       };
 
-      request.onerror = () => resolve();
-    } catch {
-      resolve();
-    }
-  });
-}
-
-export async function loadSessionFromIndexedDB(): Promise<any | null> {
-  if (typeof window === "undefined" || !window.indexedDB) return null;
-
-  return new Promise((resolve) => {
-    try {
-      const request = indexedDB.open(DB_NAME, DB_VERSION);
-
-      request.onupgradeneeded = (e: any) => {
-        const db = e.target.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME);
-        }
-      };
-
-      request.onsuccess = (e: any) => {
-        const db = e.target.result;
-        try {
-          const tx = db.transaction(STORE_NAME, "readonly");
-          const store = tx.objectStore(STORE_NAME);
-          const getReq = store.get(KEY);
-          getReq.onsuccess = () => resolve(getReq.result || null);
-          getReq.onerror = () => resolve(null);
-        } catch {
-          resolve(null);
-        }
-      };
-
+      request.onsuccess = (e: any) => resolve(e.target.result);
       request.onerror = () => resolve(null);
     } catch {
       resolve(null);
@@ -78,25 +42,51 @@ export async function loadSessionFromIndexedDB(): Promise<any | null> {
   });
 }
 
-export async function clearSessionFromIndexedDB(): Promise<void> {
-  if (typeof window === "undefined" || !window.indexedDB) return;
+export async function saveSessionToIndexedDB(data: any): Promise<void> {
+  const db = await getChurchCareDB();
+  if (!db) return;
 
   return new Promise((resolve) => {
     try {
-      const request = indexedDB.open(DB_NAME, DB_VERSION);
-      request.onsuccess = (e: any) => {
-        const db = e.target.result;
-        try {
-          const tx = db.transaction(STORE_NAME, "readwrite");
-          const store = tx.objectStore(STORE_NAME);
-          store.delete(KEY);
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-        } catch {
-          resolve();
-        }
-      };
-      request.onerror = () => resolve();
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      const store = tx.objectStore(STORE_NAME);
+      store.put(data, KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function loadSessionFromIndexedDB(): Promise<any | null> {
+  const db = await getChurchCareDB();
+  if (!db) return null;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const store = tx.objectStore(STORE_NAME);
+      const getReq = store.get(KEY);
+      getReq.onsuccess = () => resolve(getReq.result || null);
+      getReq.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function clearSessionFromIndexedDB(): Promise<void> {
+  const db = await getChurchCareDB();
+  if (!db) return;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      const store = tx.objectStore(STORE_NAME);
+      store.delete(KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
     } catch {
       resolve();
     }

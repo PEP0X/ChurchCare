@@ -385,6 +385,7 @@ dependencies = [
  "image",
  "lopdf",
  "obfstr",
+ "rayon",
  "reqwest 0.12.28",
  "rustybuzz",
  "serde",

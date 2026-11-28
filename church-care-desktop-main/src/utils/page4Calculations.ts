@@ -21,8 +21,11 @@ export function parseNumericValue(val: any): number {
     str = str.split(arabicDigits[i]).join(String(i));
   }
 
-  // Remove common currency markers, commas, or extra characters
-  str = str.replace(/[^\d.-]/g, "");
+  // Arabic decimal separator (٫) → ".", Arabic thousands separator (٬) and commas dropped
+  str = str.replace(/٫/g, ".").replace(/[٬,]/g, "");
+
+  // Remove currency markers ("ج.م" contributes a stray "." otherwise) and other characters
+  str = str.replace(/ج\.?م/g, "").replace(/[^\d.-]/g, "");
   const num = parseFloat(str);
   return isNaN(num) ? 0 : num;
 }
@@ -106,15 +109,29 @@ export function calculateFamilyMembersIncome(rootData: any): number {
       total += parseNumericValue(m?.income);
     }
   }
-  if (Array.isArray(p3.other_persons)) {
-    for (const op of p3.other_persons) {
-      total += parseNumericValue(op?.income);
+  // Other residents (the 4 rows at the bottom of page 3) are stored twice: in `other_members`
+  // keyed by row number (what the page edits) and in the compact `other_persons` list. Count
+  // each resident's income once: the row entry wins, `other_persons` only fills rows it lacks.
+  const residentIncome = new Map<string, number>();
+  const otherMembers = p3.other_members;
+  if (otherMembers && typeof otherMembers === "object") {
+    for (const [rowKey, om] of Object.entries(otherMembers as Record<string, any>)) {
+      if (om && typeof om === "object" && "income" in om) {
+        residentIncome.set(String(rowKey), parseNumericValue(om.income));
+      }
     }
   }
-  if (Array.isArray(p3.other_members)) {
-    for (const om of p3.other_members) {
-      total += parseNumericValue(om?.income);
-    }
+  if (Array.isArray(p3.other_persons)) {
+    p3.other_persons.forEach((op: any, idx: number) => {
+      if (!op) return;
+      const rowKey = String(op.id ?? idx + 1);
+      if (!residentIncome.has(rowKey)) {
+        residentIncome.set(rowKey, parseNumericValue(op.income));
+      }
+    });
+  }
+  for (const value of residentIncome.values()) {
+    total += value;
   }
   return total;
 }
@@ -244,8 +261,8 @@ export function calculateBudgetBalance(p4?: CaseStudyData["page4"] | null): Budg
  * Automatically recalculates all three tables on Page 4:
  * 1. Church Aid Total (`page4.total_church_aid`) and syncs to `page4.income.church_aid`
  * 2. Husband + Wife salaries -> `page4.income.base_salary` (المرتب الأساسي)
- * 3. Middle table micro-projects + pension + family members income -> `page4.income.side_project` (المصدر الإضافي الأول)
- * 4. Middle table relatives aid -> `page4.income.relatives_aid` (المصدر الإضافي الثاني / مساعدات الأفراد)
+ * 3. Middle table micro-projects + pension -> `page4.income.side_project` (المصدر الإضافي الأول / مشروع)
+ * 4. Middle table relatives aid + family members income -> `page4.income.relatives_aid` (المصدر الإضافي الثاني / أحد الأقارب)
  * 5. Instant zeroing/clearing when any source field is erased (prevents stuck leftover digits like "2")
  * 6. Total Monthly Income (`page4.income.total_income`)
  * 7. Total Monthly Expenses (`page4.expenses.total_expenses`)
@@ -318,16 +335,14 @@ export function recalculatePage4Totals(
     }
 
     // 2) المصدر الإضافي الأول (side_project):
-    // مشروعات الجدول الأوسط + المعاش + دخل/معاشات أفراد الأسرة (معاشات المعاقين)
+    // مشروعات الجدول الأوسط + المعاش
     if (triggeredBinding !== "page4.income.side_project") {
-      const familyIncome = calculateFamilyMembersIncome(rootData);
-      const combinedProjectsAndPension = microProjectsSum + pensionVal + familyIncome;
+      const combinedProjectsAndPension = microProjectsSum + pensionVal;
       const hasSideSources =
         MIDDLE_TABLE_PROJECT_BINDINGS.some((key) => key in rootData) ||
         "الدخل الشهري - معاش" in rootData ||
         Boolean(rootData?.page4?.pension) ||
-        Boolean(rootData?.page4?.income?.pension) ||
-        familyIncome > 0;
+        Boolean(rootData?.page4?.income?.pension);
 
       if (combinedProjectsAndPension > 0) {
         currentIncome.side_project = String(combinedProjectsAndPension);
@@ -337,14 +352,20 @@ export function recalculatePage4Totals(
     }
 
     // 3) المصدر الإضافي الثاني (relatives_aid):
-    // مساعدات أحد الأفراد من الجدول الأوسط
+    // دخل الأبناء/أفراد الأسرة من الصفحة 3 + مساعدات أحد الأفراد من الجدول الأوسط
     if (triggeredBinding !== "page4.income.relatives_aid") {
+      const familyIncome = calculateFamilyMembersIncome(rootData);
+      const combinedRelatives = relativesAid + familyIncome;
       const hasRelativesSource =
         "الدخل الشهري - مساعدات احد الافراد" in rootData ||
-        "الدخل الشهري - مساعدات أحد الأفراد" in rootData;
+        "الدخل الشهري - مساعدات أحد الأفراد" in rootData ||
+        Boolean(rootData?.page3?.family_members?.some((m: any) => m && "income" in m)) ||
+        Boolean(rootData?.page3?.other_persons?.some((op: any) => op && "income" in op)) ||
+        Boolean(rootData?.page3?.other_members?.some((om: any) => om && "income" in om)) ||
+        familyIncome > 0;
 
-      if (relativesAid > 0) {
-        currentIncome.relatives_aid = String(relativesAid);
+      if (combinedRelatives > 0) {
+        currentIncome.relatives_aid = String(combinedRelatives);
       } else if (hasRelativesSource) {
         currentIncome.relatives_aid = "";
       }

@@ -68,6 +68,55 @@ html, body, #root {
   background: #f59e0b;
 }
 
+/* Entrance animations used across modals, menus and toasts
+   (animate-in / fade-in / zoom-in-95 / slide-in-from-top-N). */
+@keyframes cc-enter {
+  from {
+    opacity: var(--cc-enter-opacity, 1);
+    transform: translate3d(0, var(--cc-enter-y, 0), 0) scale(var(--cc-enter-scale, 1));
+  }
+}
+
+.animate-in {
+  animation: cc-enter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.fade-in { --cc-enter-opacity: 0; }
+.zoom-in-95 { --cc-enter-scale: 0.95; }
+.slide-in-from-top-2 { --cc-enter-y: -0.5rem; }
+.slide-in-from-top-3 { --cc-enter-y: -0.75rem; }
+.slide-in-from-top-4 { --cc-enter-y: -1rem; }
+
+/* Toasts are centred with translate-x; animate only opacity/offset so they stay centred */
+.fixed.-translate-x-1\/2.animate-in {
+  animation-name: cc-enter-centered;
+}
+@keyframes cc-enter-centered {
+  from {
+    opacity: var(--cc-enter-opacity, 1);
+    transform: translate3d(-50%, var(--cc-enter-y, 0), 0);
+  }
+}
+
+/* Clear keyboard focus indicator for buttons and links (mouse clicks stay unaffected) */
+button:focus-visible,
+a:focus-visible,
+[role="button"]:focus-visible,
+summary:focus-visible {
+  outline: 2px solid #f59e0b;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 /* Erroneous Field Animation & Shake */
 @keyframes field-shake {
   0%, 100% { transform: translateX(0); }

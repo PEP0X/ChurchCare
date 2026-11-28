@@ -1,8 +1,27 @@
-import React, { useState, useMemo, useEffect, useRef } from "react";
+import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import { CaseStudyData, OtherResident } from "./types/schema";
 import { DocumentLayout } from "./types/layout";
 import { DEFAULT_DOCUMENT_LAYOUT } from "./config/defaultDocumentLayout";
 import { InteractiveDocumentCanvas } from "./components/canvas/InteractiveDocumentCanvas";
+import { TEMPLATE_IMAGES } from "./utils/templateImages";
+import {
+  countEmbeddedImages,
+  getCleanInitialState,
+  isMockTestData,
+  sanitizeAndMergeCaseData,
+  applyCaseUpdate,
+  isSameCaseContent
+} from "./utils/caseData";
+import { getValueByPath, setValueByPath } from "./utils/fieldBindings";
+import { loadActiveLayout, saveActiveLayout } from "./utils/layoutStorage";
+import {
+  createBirthCertsPage,
+  createIdCardsPage,
+  createLedgerPage,
+  extraIndexToPageNumber,
+  insertExtraPage
+} from "./utils/extraPages";
+import { ConfirmDialog, ConfirmOptions } from "./components/ConfirmDialog";
 const VisualCoordinateStudio = React.lazy(() =>
   import("./components/studio/VisualCoordinateStudio").then((m) => ({ default: m.VisualCoordinateStudio }))
 );
@@ -19,7 +38,31 @@ const AboutModal = React.lazy(() =>
 const UpdateNotificationModal = React.lazy(() =>
   import("./components/UpdateNotificationModal").then((m) => ({ default: m.UpdateNotificationModal }))
 );
+const RecentCasesModal = React.lazy(() =>
+  import("./components/modals/RecentCasesModal").then((m) => ({ default: m.RecentCasesModal }))
+);
+const BatchExportModal = React.lazy(() =>
+  import("./components/modals/BatchExportModal").then((m) => ({ default: m.BatchExportModal }))
+);
+const AutoRecoveryModal = React.lazy(() =>
+  import("./components/modals/AutoRecoveryModal").then((m) => ({ default: m.AutoRecoveryModal }))
+);
+const ExportProgressModal = React.lazy(() =>
+  import("./components/modals/ExportProgressModal").then((m) => ({ default: m.ExportProgressModal }))
+);
 import { checkForAppUpdates, UpdateCheckResult } from "./services/updaterService";
+import {
+  saveCaseToLibrary,
+  generateCaseRecordId,
+  RecentCaseRecord
+} from "./services/caseLibraryService";
+import {
+  saveEmergencyDraft,
+  getEmergencyDraft,
+  clearEmergencyDraft,
+  isDraftWorthRecovering,
+  AutoRecoveryDraft
+} from "./services/autoRecoveryService";
 import { useSidecar } from "./hooks/useSidecar";
 import { parseEgyptianNationalId } from "./hooks/useNationalId";
 import { recalculatePage4Totals, MIDDLE_TABLE_PROJECT_BINDINGS } from "./utils/page4Calculations";
@@ -51,6 +94,8 @@ import {
   Check,
   ShieldCheck,
   FolderOpen,
+  FolderClock,
+  Printer,
   Save,
   FileText,
   Info,
@@ -88,658 +133,34 @@ const HUSBAND_STATUS_OPTIONS: { id: HusbandStatus; label: string; icon: string; 
   { id: "other", label: "أخرى...", icon: "✍️", desc: "حالة استثنائية أخرى يحددها الباحث" }
 ];
 
-const BINDING_ALIASES: Record<string, string[]> = {
-  "page6.head_name": ["page6.family_head", "page2.husband.name", "page2.wife.name"],
-  "page6.family_head": ["page6.head_name", "page2.husband.name", "page2.wife.name"],
-  "page6.church_id": ["page6.church_records_id", "page1.church_study_id"],
-  "page6.church_records_id": ["page6.church_id", "page1.church_study_id"],
-  "page6.care_id": ["page6.cathedral_care_id", "page1.cathedral_care_id"],
-  "page6.cathedral_care_id": ["page6.care_id", "page1.cathedral_care_id"],
-  "page6.member_id": ["page6.church_membership_id", "page1.church_membership_id"],
-  "page6.church_membership_id": ["page6.member_id", "page1.church_membership_id"],
-  "page5.other_notes": ["page5.notes"],
-  "page5.notes": ["page5.other_notes"],
-  "page4.total_church_aid": ["page4.church_aid.Total", "page4.church_aid_total"],
-  "page4.church_aid.Total": ["page4.total_church_aid", "page4.church_aid_total"],
-  "page4.church_aid_total": ["page4.total_church_aid", "page4.church_aid.Total"],
-  "page4.church_aid_total_notes": ["page4.church_aid.purpose"],
-  "page4.church_aid.purpose": ["page4.church_aid_total_notes"],
-  "الدخل الشهري - معاش": ["page4.income.pension", "page4.pension"],
-  "page4.income.pension": ["الدخل الشهري - معاش", "page4.pension"],
-  "page4.pension": ["الدخل الشهري - معاش", "page4.income.pension"],
-  "page3.family_members_notes": ["Page3.comment1"],
-  "Page3.comment1": ["page3.family_members_notes"],
-  "page3.other_members_notes": ["Page3.comment2"],
-  "Page3.comment2": ["page3.other_members_notes"],
-  "page3.medical_conditions.continuous_treatment": ["Page3.medicine", "page3.medicine"],
-  "Page3.medicine": ["page3.medical_conditions.continuous_treatment", "page3.medicine"],
-  "page2.gov_programs.has_ration_card": ["custom.select_6228"],
-  "custom.select_6228": ["page2.gov_programs.has_ration_card"],
-  "page2.housing_type": ["Page2.live", "page2.address.housing_type"],
-  "Page2.live": ["page2.housing_type", "page2.address.housing_type"],
-  "page2.emergency_contacts[0].name": ["Page2.name1"],
-  "Page2.name1": ["page2.emergency_contacts[0].name"],
-  "page2.emergency_contacts[0].phone": ["Page2.number1"],
-  "Page2.number1": ["page2.emergency_contacts[0].phone"],
-  "page2.emergency_contacts[1].name": ["Page2.name2"],
-  "Page2.name2": ["page2.emergency_contacts[1].name"],
-  "page2.emergency_contacts[1].phone": ["Page2.number2"],
-  "Page2.number2": ["page2.emergency_contacts[1].phone"],
-  "page2.emergency_contacts[2].name": ["Page2.name3"],
-  "Page2.name3": ["page2.emergency_contacts[2].name"],
-  "page2.emergency_contacts[2].phone": ["Page2.number3"],
-  "Page2.number3": ["page2.emergency_contacts[2].phone"],
-  "page2.emergency_contacts[3].name": ["Page2.name4"],
-  "Page2.name4": ["page2.emergency_contacts[3].name"],
-  "page2.emergency_contacts[3].phone": ["Page2.number4"],
-  "Page2.number4": ["page2.emergency_contacts[3].phone"],
-  "page2.address.housing_notes": ["page2.address.notes"],
-  "page2.address.notes": ["page2.address.housing_notes"],
-  "page1.church_name": ["Page1.churchName"],
-  "husband_id_image": ["page1.husband_id_image"],
-  "page1.husband_id_image": ["husband_id_image"],
-  "husband_id_back_image": ["page1.husband_id_back_image"],
-  "page1.husband_id_back_image": ["husband_id_back_image"],
-  "wife_id_image": ["page1.wife_id_image"],
-  "page1.wife_id_image": ["wife_id_image"],
-  "wife_id_back_image": ["page1.wife_id_back_image"],
-  "page1.wife_id_back_image": ["wife_id_back_image"]
-};
 
-// Safe path value writer with alias synchronization
-function setValueByPath(obj: any, path: string, value: any): any {
-  const parts = path.replace(/\[/g, ".").replace(/\]/g, "").split(".").filter(Boolean);
-  const newObj = JSON.parse(JSON.stringify(obj));
-  let current = newObj;
-  for (let i = 0; i < parts.length - 1; i++) {
-    const part = parts[i];
-    if (current[part] == null) {
-      const nextPart = parts[i + 1];
-      current[part] = /^\d+$/.test(nextPart) ? [] : {};
-    }
-    current = current[part];
-  }
-  current[parts[parts.length - 1]] = value;
-
-  // Synchronize aliases so both root keys and sub-paths remain in sync
-  const alts = BINDING_ALIASES[path];
-  if (alts) {
-    for (const alt of alts) {
-      const altParts = alt.replace(/\[/g, ".").replace(/\]/g, "").split(".").filter(Boolean);
-      let altCurrent = newObj;
-      for (let i = 0; i < altParts.length - 1; i++) {
-        const altPart = altParts[i];
-        if (altCurrent[altPart] == null) {
-          const nextPart = altParts[i + 1];
-          altCurrent[altPart] = /^\d+$/.test(nextPart) ? [] : {};
-        }
-        altCurrent = altCurrent[altPart];
-      }
-      altCurrent[altParts[altParts.length - 1]] = value;
-    }
-  }
-
-  return newObj;
-}
-
-// Counts all embedded images in case study
-function countEmbeddedImages(d: CaseStudyData): number {
-  let count = 0;
-  if (d.husband_id_image && typeof d.husband_id_image === "string" && d.husband_id_image.trim()) count++;
-  if (d.husband_id_back_image && typeof d.husband_id_back_image === "string" && d.husband_id_back_image.trim()) count++;
-  if (d.wife_id_image && typeof d.wife_id_image === "string" && d.wife_id_image.trim()) count++;
-  if (d.wife_id_back_image && typeof d.wife_id_back_image === "string" && d.wife_id_back_image.trim()) count++;
-  if (Array.isArray(d.extra_pages)) {
-    for (const ep of d.extra_pages) {
-      if (ep.type === "id_cards" || ep.type === "birth_certs") {
-        for (const img of ep.images || []) {
-          if (img && typeof img === "string" && img.trim()) {
-            count++;
-          }
-        }
-      }
-    }
-  }
-  return count;
-}
-
-const INITIAL_EMPTY_STATE: CaseStudyData = {
-  husband_id_image: undefined,
-  husband_id_back_image: undefined,
-  wife_id_image: undefined,
-  wife_id_back_image: undefined,
-  page1: {
-    study_date: "",
-    church_study_id: "",
-    church_name: "",
-    day: "",
-    month: "",
-    year: "",
-    area: "",
-    responsible_priest: "",
-    cathedral_care_id: "",
-    church_membership_id: ""
-  },
-  page2: {
-    husband: {
-      name: "",
-      nickname: "",
-      national_id: "",
-      job: "",
-      salary: "",
-      phone: "",
-      confession_father: "",
-      insurance_no: "",
-      status: "present",
-      custom_status: ""
-    },
-    wife: {
-      name: "",
-      nickname: "",
-      national_id: "",
-      job: "",
-      salary: "",
-      phone: "",
-      confession_father: "",
-      insurance_no: ""
-    },
-    address: {
-      street: "",
-      building_no: "",
-      governorate: "",
-      area: "",
-      landmark: "",
-      housing_type: "",
-      children_phones: "",
-      notes: ""
-    },
-    gov_programs: {
-      has_ration_card: "نعم",
-      ration_members_count: "",
-      program_1: "بلا",
-      program_2: "بلا"
-    }
-  },
-  page3: {
-    family_members: [],
-    other_persons: [],
-    housing_description: "",
-    medical_conditions: {
-      diseases: "",
-      mental_addiction: "",
-      disability: "",
-      abandoned_parent: "",
-      other_circumstances: ""
-    }
-  },
-  page4: {
-    church_aid: [],
-    income: {
-      church_aid: "",
-      medical_aid: "",
-      study_aid: "",
-      base_salary: "",
-      side_project: "",
-      relatives_aid: "",
-      total_income: ""
-    },
-    expenses: {
-      living_basics: "",
-      utilities: "",
-      phone: "",
-      rent: "",
-      medical: "",
-      education: "",
-      total_expenses: ""
-    }
-  },
-  page5: {
-    duration: "",
-    entry_reason: "",
-    approved_amount: "",
-    notes: "",
-    committee_members: ["", "", ""]
-  },
-  page6: {
-    family_head: "",
-    church_records_id: "",
-    cathedral_care_id: "",
-    church_membership_id: "",
-    from_date: "",
-    to_date: "",
-    aid_ledger: [],
-    signatures: ["", "", ""]
-  }
-};
-
-/**
- * Detects legacy mock test data (e.g. from development sample state)
- * so that the user's workspace starts 100% clean and pristine.
- */
-export function isMockTestData(raw: any): boolean {
-  if (!raw || typeof raw !== "object") return false;
-  const p1 = raw.page1 || raw.Page1 || {};
-  const p2 = raw.page2 || raw.Page2 || {};
-  const husband = p2.husband || {};
-  const wife = p2.wife || {};
-
-  if (husband.name === "مينا حنا الله جرجس") return true;
-  if (husband.national_id === "28504121470997") return true;
-  if (wife.name === "مريم فهيم زكي عبد المسيح") return true;
-  if (
-    p1.church_study_id === "784/2026" &&
-    (p1.cathedral_care_id === "CAT-9042" || p1.responsible_priest === "القمص بيشوي حليم")
-  ) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * Returns a pristine, clean initial state with no dummy/mock data.
- * Prefills today's date and the church name if locked by hardware license.
- */
-export function getCleanInitialState(lockedChurch?: string | null): CaseStudyData {
-  const now = new Date();
-  const day = String(now.getDate()).padStart(2, "0");
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const year = String(now.getFullYear());
-  const formattedDate = `${year}/${month}/${day}`;
-
-  return {
-    ...INITIAL_EMPTY_STATE,
-    page1: {
-      ...INITIAL_EMPTY_STATE.page1,
-      study_date: formattedDate,
-      day,
-      month,
-      year,
-      church_name: lockedChurch || ""
-    },
-    page2: {
-      ...INITIAL_EMPTY_STATE.page2,
-      husband: { ...INITIAL_EMPTY_STATE.page2.husband },
-      wife: { ...INITIAL_EMPTY_STATE.page2.wife },
-      address: { ...INITIAL_EMPTY_STATE.page2.address },
-      gov_programs: { ...INITIAL_EMPTY_STATE.page2.gov_programs }
-    },
-    page3: {
-      ...INITIAL_EMPTY_STATE.page3,
-      family_members: [],
-      other_persons: [],
-      medical_conditions: { ...INITIAL_EMPTY_STATE.page3.medical_conditions }
-    },
-    page4: {
-      ...INITIAL_EMPTY_STATE.page4,
-      church_aid: [],
-      income: { ...INITIAL_EMPTY_STATE.page4.income },
-      expenses: { ...INITIAL_EMPTY_STATE.page4.expenses }
-    },
-    page5: {
-      ...INITIAL_EMPTY_STATE.page5,
-      committee_members: ["", "", ""]
-    },
-    page6: {
-      ...INITIAL_EMPTY_STATE.page6,
-      aid_ledger: [],
-      signatures: ["", "", ""]
-    },
-    extra_pages: []
-  };
-}
-
-/**
- * Deeply validates, normalizes, and merges incoming JSON data with INITIAL_EMPTY_STATE
- * to ensure 100% data integrity without missing keys or crash vectors.
- */
-function sanitizeAndMergeCaseData(raw: any): CaseStudyData {
-  if (!raw || typeof raw !== "object") {
-    return { ...INITIAL_EMPTY_STATE };
-  }
-
-  // Handle both page1 and legacy Page1
-  const rawP1 = raw.page1 || raw.Page1 || {};
-  const page1: CaseStudyData["page1"] = {
-    study_date: String(rawP1.study_date || rawP1.studyDate || INITIAL_EMPTY_STATE.page1.study_date || ""),
-    church_study_id: String(rawP1.church_study_id || rawP1.churchStudyId || rawP1.study_id || ""),
-    church_name: String(rawP1.church_name || rawP1.churchName || INITIAL_EMPTY_STATE.page1.church_name || ""),
-    day: String(rawP1.day || ""),
-    month: String(rawP1.month || ""),
-    year: String(rawP1.year || ""),
-    area: String(rawP1.area || ""),
-    responsible_priest: String(rawP1.responsible_priest || rawP1.responsiblePriest || ""),
-    cathedral_care_id: String(rawP1.cathedral_care_id || rawP1.cathedralCareId || ""),
-    church_membership_id: String(rawP1.church_membership_id || rawP1.churchMembershipId || "")
-  };
-
-  const rawP2 = raw.page2 || raw.Page2 || {};
-  const rawHusband = rawP2.husband || {};
-  const rawWife = rawP2.wife || {};
-  const rawAddress = rawP2.address || {};
-  const rawGov = rawP2.gov_programs || {};
-
-  const page2: CaseStudyData["page2"] = {
-    ...rawP2,
-    husband: {
-      ...rawHusband,
-      name: String(rawHusband.name || ""),
-      nickname: String(rawHusband.nickname || ""),
-      national_id: String(rawHusband.national_id || rawHusband.nationalId || ""),
-      job: String(rawHusband.job || ""),
-      salary: rawHusband.salary ?? "",
-      phone: String(rawHusband.phone || ""),
-      confession_father: String(rawHusband.confession_father || rawHusband.confessionFather || ""),
-      insurance_no: String(rawHusband.insurance_no || rawHusband.insuranceNo || ""),
-      status: rawHusband.status || "present",
-      custom_status: String(rawHusband.custom_status || "")
-    },
-    wife: {
-      ...rawWife,
-      name: String(rawWife.name || ""),
-      nickname: String(rawWife.nickname || ""),
-      national_id: String(rawWife.national_id || rawWife.nationalId || ""),
-      job: String(rawWife.job || ""),
-      salary: rawWife.salary ?? "",
-      phone: String(rawWife.phone || ""),
-      confession_father: String(rawWife.confession_father || rawWife.confessionFather || ""),
-      insurance_no: String(rawWife.insurance_no || rawWife.insuranceNo || ""),
-      status: rawWife.status || "present",
-      custom_status: String(rawWife.custom_status || "")
-    },
-    address: {
-      ...rawAddress,
-      street: String(rawAddress.street || ""),
-      building_no: String(rawAddress.building_no || rawAddress.buildingNo || ""),
-      governorate: String(rawAddress.governorate || ""),
-      area: String(rawAddress.area || ""),
-      landmark: String(rawAddress.landmark || ""),
-      housing_type: String(rawAddress.housing_type || rawAddress.housingType || rawP2.housing_type || ""),
-      children_phones: String(rawAddress.children_phones || rawAddress.childrenPhones || ""),
-      notes: String(rawAddress.notes || "")
-    },
-    housing_type: rawP2.housing_type,
-    emergency_contacts: Array.isArray(rawP2.emergency_contacts) ? rawP2.emergency_contacts : [],
-    gov_programs: {
-      ...rawGov,
-      has_ration_card: String(rawGov.has_ration_card ?? rawGov.hasRationCard ?? "نعم"),
-      ration_members_count: rawGov.ration_members_count ?? rawGov.rationMembersCount ?? "",
-      program_1: String(rawGov.program_1 || rawGov.program1 || "بلا"),
-      program_2: String(rawGov.program_2 || rawGov.program2 || "بلا")
-    }
-  };
-
-  const rawP3 = raw.page3 || raw.Page3 || {};
-  const rawMed = rawP3.medical_conditions || {};
-
-  // Lossless 3-way synchronization for Page 3 other members:
-  // Merges other_persons, family_other_members, and other_members seamlessly
-  const rawOtherPersons = Array.isArray(rawP3.other_persons) ? rawP3.other_persons : [];
-  const rawFom = rawP3.family_other_members;
-  const rawOm = rawP3.other_members;
-
-  const isOneBased = (src: any) => {
-    if (!src) return false;
-    if (Array.isArray(src)) {
-      return src[0] == null && (src[1] != null || src[2] != null);
-    }
-    if (typeof src === "object") {
-      return ("1" in src || 1 in src) && !("0" in src || 0 in src);
-    }
-    return false;
-  };
-
-  const isFom1 = isOneBased(rawFom);
-  const isOm1 = isOneBased(rawOm);
-
-  const normalizedOtherPersons: OtherResident[] = [];
-  const normalizedFom: any[] = [];
-  const normalizedOm: any[] = [];
-
-  for (let idx = 0; idx < 4; idx++) {
-    const rowNum = idx + 1; // 1, 2, 3, 4
-    const op = rawOtherPersons[idx];
-    const fom = isFom1
-      ? (Array.isArray(rawFom) ? rawFom[rowNum] : rawFom?.[rowNum] ?? rawFom?.[String(rowNum)])
-      : (Array.isArray(rawFom) ? rawFom[idx] : rawFom?.[idx] ?? rawFom?.[String(idx)]);
-    const om = isOm1
-      ? (Array.isArray(rawOm) ? rawOm[rowNum] : rawOm?.[rowNum] ?? rawOm?.[String(rowNum)])
-      : (Array.isArray(rawOm) ? rawOm[idx] : rawOm?.[idx] ?? rawOm?.[String(idx)]);
-
-    const name = String(op?.name || fom?.name || om?.name || "").trim();
-    const nid = String(op?.national_id || op?.nationalId || fom?.national_id || fom?.nid || om?.national_id || om?.nid || "").trim();
-    const kinship = String(op?.kinship || fom?.relavent || fom?.kinship || om?.relavent || om?.kinship || "").trim();
-    const status = String(op?.social_status || op?.socialStatus || fom?.Status || fom?.social_status || om?.Status || om?.social_status || "").trim();
-    const eduJob = String(op?.education_job || op?.educationJob || fom?.sYear || fom?.education_job || om?.sYear || om?.education_job || "").trim();
-    const income = op?.income ?? fom?.income ?? om?.income ?? "";
-    const confession = String(op?.confession_father || op?.confessionFather || fom?.confession_father || om?.confession_father || "").trim();
-
-    const hasData = Boolean(name || nid || kinship || status || eduJob || (income !== "" && income !== null && income !== undefined) || confession);
-
-    // Automated deduplication: if this row has identical name AND nid to the previous row, it's a ghost duplicate
-    const prevRow = normalizedOtherPersons.filter(Boolean).slice(-1)[0];
-    const isDuplicateOfPrev = prevRow && hasData && (
-      (nid && prevRow.national_id && nid === prevRow.national_id) ||
-      (name && prevRow.name && name === prevRow.name && (!nid || nid === prevRow.national_id))
-    );
-
-    if (hasData && !isDuplicateOfPrev) {
-      normalizedOtherPersons[idx] = {
-        id: String(op?.id || rowNum),
-        name,
-        national_id: nid,
-        kinship,
-        social_status: status,
-        ...(eduJob ? { education_job: eduJob } : {}),
-        ...(income ? { income } : {}),
-        ...(confession ? { confession_father: confession } : {})
-      } as any;
-
-      normalizedFom[rowNum] = {
-        name,
-        national_id: nid,
-        relavent: kinship,
-        Status: status,
-        sYear: eduJob,
-        confession_father: confession
-      };
-
-      normalizedOm[rowNum] = {
-        income
-      };
-    }
-  }
-  const cleanOtherPersons = normalizedOtherPersons.filter(Boolean);
-
-  const page3: CaseStudyData["page3"] = {
-    ...rawP3,
-    family_members: Array.isArray(rawP3.family_members)
-      ? rawP3.family_members.map((m: any, idx: number) => ({
-        id: String(m.id || idx + 1),
-        name: String(m.name || ""),
-        national_id: String(m.national_id || m.nationalId || ""),
-        social_status: String(m.social_status || m.socialStatus || ""),
-        education_job: String(m.education_job || m.educationJob || ""),
-        income: m.income ?? "",
-        confession_father: String(m.confession_father || m.confessionFather || "")
-      }))
-      : [],
-    other_persons: cleanOtherPersons,
-    family_other_members: normalizedFom,
-    other_members: normalizedOm,
-    housing_description: String(rawP3.housing_description || ""),
-    family_members_notes: String(rawP3.family_members_notes || ""),
-    other_members_notes: String(rawP3.other_members_notes || ""),
-    medical_conditions: {
-      ...rawMed,
-      diseases: String(rawMed.diseases || ""),
-      continuous_treatment: String(rawMed.continuous_treatment || ""),
-      mental_addiction: String(rawMed.mental_addiction || ""),
-      disability: String(rawMed.disability || ""),
-      abandoned_parent: String(rawMed.abandoned_parent || ""),
-      other_circumstances: String(rawMed.other_circumstances || "")
-    }
-  };
-
-  const rawP4 = raw.page4 || raw.Page4 || {};
-  const rawIncome = rawP4.income || {};
-  const rawExpenses = rawP4.expenses || {};
-  const pensionVal = raw["الدخل الشهري - معاش"] ?? rawP4.pension ?? rawIncome.pension ?? "";
-
-  let page4: CaseStudyData["page4"] = {
-    ...rawP4,
-    church_aid: Array.isArray(rawP4.church_aid)
-      ? rawP4.church_aid.map((a: any, idx: number) => ({
-        id: String(a.id || idx + 1),
-        church_name: String(a.church_name || a.churchName || ""),
-        value: Number(a.value) || 0,
-        purpose: String(a.purpose || "")
-      }))
-      : [],
-    total_church_aid: rawP4.total_church_aid ?? 0,
-    church_aid_total_notes: String(rawP4.church_aid_total_notes || ""),
-    pension: pensionVal,
-    income: {
-      ...rawIncome,
-      church_aid: rawIncome.church_aid ?? "",
-      medical_aid: rawIncome.medical_aid ?? "",
-      study_aid: rawIncome.study_aid ?? "",
-      base_salary: rawIncome.base_salary ?? "",
-      side_project: rawIncome.side_project ?? "",
-      relatives_aid: rawIncome.relatives_aid ?? "",
-      pension: pensionVal,
-      total_income: rawIncome.total_income ?? ""
-    },
-    expenses: {
-      ...rawExpenses,
-      living_basics: rawExpenses.living_basics ?? "",
-      utilities: rawExpenses.utilities ?? "",
-      phone: rawExpenses.phone ?? "",
-      rent: rawExpenses.rent ?? "",
-      medical: rawExpenses.medical ?? "",
-      education: rawExpenses.education ?? "",
-      total_expenses: rawExpenses.total_expenses ?? ""
-    }
-  };
-
-  // Sanitize any Middle Table project bindings in raw if they contain text like "لا يوجد"
-  const sanitizedRaw = { ...raw };
-  for (const pKey of MIDDLE_TABLE_PROJECT_BINDINGS) {
-    if (sanitizedRaw[pKey] !== undefined && sanitizedRaw[pKey] !== null) {
-      const pStr = String(sanitizedRaw[pKey]).trim();
-      if (pStr && !/[\d٠-٩]/.test(pStr)) {
-        sanitizedRaw[pKey] = "";
-      }
-    }
-  }
-
-  page4 = recalculatePage4Totals(page4, { ...sanitizedRaw, page2, page3, ["الدخل الشهري - معاش"]: pensionVal });
-
-  const rawP5 = raw.page5 || raw.Page5 || {};
-  const rawComm = Array.isArray(rawP5.committee_members) ? rawP5.committee_members : [];
-  const page5: CaseStudyData["page5"] = {
-    ...rawP5,
-    duration: String(rawP5.duration || ""),
-    entry_reason: String(rawP5.entry_reason || ""),
-    approved_amount: rawP5.approved_amount ?? "",
-    notes: String(rawP5.notes || ""),
-    other_notes: String(rawP5.other_notes || ""),
-    committee_members: [
-      String(rawComm[0] || ""),
-      String(rawComm[1] || ""),
-      String(rawComm[2] || "")
-    ]
-  };
-
-  const rawP6 = raw.page6 || raw.Page6 || {};
-  const rawSigs = Array.isArray(rawP6.signatures) ? rawP6.signatures : [];
-  const page6: CaseStudyData["page6"] = {
-    ...rawP6,
-    family_head: String(rawP6.family_head || rawP6.head_name || getHeadOfHouseholdName({ page2, page6: rawP6 }) || ""),
-    church_records_id: String(rawP6.church_records_id || rawP6.church_id || rawP1.church_study_id || rawP1.churchStudyId || ""),
-    cathedral_care_id: String(rawP6.cathedral_care_id || rawP6.care_id || rawP1.cathedral_care_id || rawP1.cathedralCareId || ""),
-    church_membership_id: String(rawP6.church_membership_id || rawP6.member_id || rawP1.church_membership_id || rawP1.churchMembershipId || ""),
-    from_date: String(rawP6.from_date || ""),
-    to_date: String(rawP6.to_date || ""),
-    aid_ledger: Array.isArray(rawP6.aid_ledger)
-      ? rawP6.aid_ledger.map((e: any, idx: number) => ({
-        id: String(e.id || idx + 1),
-        aid_type: String(e.aid_type || ""),
-        amount: String(e.amount ?? ""),
-        entity: String(e.entity || ""),
-        date: String(e.date || ""),
-        recipient_signature: String(e.recipient_signature || "")
-      }))
-      : [],
-    signatures: [
-      String(rawSigs[0] || ""),
-      String(rawSigs[1] || ""),
-      String(rawSigs[2] || "")
-    ]
-  };
-
-  // Extra pages normalization
-  const extra_pages: ExtraPage[] = Array.isArray(raw.extra_pages)
-    ? raw.extra_pages.map((ep: any, idx: number) => {
-      if (ep.type === "id_cards") {
-        const imgs = Array.isArray(ep.images) ? [...ep.images] : [];
-        while (imgs.length < 8) imgs.push(undefined);
-        return {
-          id: String(ep.id || `extra-id-${idx}`),
-          type: "id_cards",
-          title: String(ep.title || `صفحة البطايق (${idx + 1})`),
-          images: imgs.slice(0, 8),
-          labels: Array.isArray(ep.labels) ? ep.labels : undefined
-        } as ExtraIdCardsPage;
-      } else if (ep.type === "birth_certs") {
-        const imgs = Array.isArray(ep.images) ? [ep.images[0], ep.images[1]] : [undefined, undefined];
-        return {
-          id: String(ep.id || `extra-bc-${idx}`),
-          type: "birth_certs",
-          title: String(ep.title || `شهادات الميلاد (${idx + 1})`),
-          images: imgs,
-          labels: (Array.isArray(ep.labels) && ep.labels.length > 0 && !ep.labels[0].includes("يمين") && !ep.labels[0].includes("شمال"))
-            ? ep.labels
-            : ["شهادة 1", "شهادة 2"]
-        } as ExtraBirthCertsPage;
-      } else {
-        return {
-          id: String(ep.id || `extra-ledger-${idx}`),
-          type: "duplicated_ledger",
-          title: String(ep.title || `سجل الصرف (متابعة ${idx + 2})`),
-          page6Data: ep.page6Data ? { ...page6, ...ep.page6Data } : { ...page6, aid_ledger: [] }
-        } as DuplicatedLedgerPage;
-      }
-    })
-    : [];
-
-  return {
-    ...raw, // Preserves all root-level layout fields like "الدخل الشهري - معاش", "الدخل الشهري - كشك", etc.
-    husband_id_image: raw.husband_id_image,
-    husband_id_back_image: raw.husband_id_back_image,
-    wife_id_image: raw.wife_id_image,
-    wife_id_back_image: raw.wife_id_back_image,
-    ["الدخل الشهري - معاش"]: pensionVal,
-    page1: { ...rawP1, ...page1 },
-    page2: { ...rawP2, ...page2 },
-    page3: { ...rawP3, ...page3 },
-    page4: { ...rawP4, ...page4 },
-    page5: { ...rawP5, ...page5 },
-    page6: { ...rawP6, ...page6 },
-    extra_pages
-  };
-}
 
 /**
  * Saves case data to browser/WebView localStorage safely without crashing if size exceeds quota.
  */
+const ZOOM_MIN = 0.5;
+const ZOOM_MAX = 2.0;
+function clampZoom(value: number): number {
+  return Math.round(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, value)) * 100) / 100;
+}
+
+// Once a full copy has overflowed the localStorage quota, later saves go straight to the
+// image-free copy instead of serializing several MB only to have the write rejected again.
+// IndexedDB always keeps the complete case including images.
+let localStorageQuotaExceeded = false;
+
 function safeSaveToLocalStorage(caseData: CaseStudyData) {
   // Asynchronously preserve 100% of case data and high-res images in IndexedDB (No 5MB limit)
   saveSessionToIndexedDB(caseData).catch((err) => console.warn("IndexedDB save error:", err));
 
   try {
+    if (localStorageQuotaExceeded) throw new Error("quota previously exceeded");
     localStorage.setItem("church_care_active_case_data", JSON.stringify(caseData));
   } catch (err) {
-    console.warn("localStorage quota exceeded, caching stripped metadata copy in localStorage:", err);
+    if (!localStorageQuotaExceeded) {
+      console.warn("localStorage quota exceeded, caching stripped metadata copy in localStorage:", err);
+    }
+    localStorageQuotaExceeded = true;
     try {
       const stripped: CaseStudyData = {
         ...caseData,
@@ -774,6 +195,29 @@ export const App: React.FC = () => {
   const [showAboutModal, setShowAboutModal] = useState<boolean>(false);
   const [licenseReason, setLicenseReason] = useState<string | null>(null);
   const [activeUpdateInfo, setActiveUpdateInfo] = useState<UpdateCheckResult | null>(null);
+
+  // 📂 Case Library, Batch Export, and Auto-Recovery States
+  const [showRecentCasesModal, setShowRecentCasesModal] = useState<boolean>(false);
+  const [showBatchExportModal, setShowBatchExportModal] = useState<boolean>(false);
+  const [batchInitialCases, setBatchInitialCases] = useState<RecentCaseRecord[]>([]);
+  const [recoveryDraft, setRecoveryDraft] = useState<AutoRecoveryDraft | null>(null);
+  const [showRecoveryModal, setShowRecoveryModal] = useState<boolean>(false);
+
+  // 🚀 PDF Export High-Performance Progress & Loading State
+  const [exportModalState, setExportModalState] = useState<{
+    isOpen: boolean;
+    isGenerating: boolean;
+    isSuccess: boolean;
+    caseName?: string;
+    outputPath?: string;
+    errorMessage?: string | null;
+    elapsedMs?: number;
+    fileSizeBytes?: number;
+  }>({
+    isOpen: false,
+    isGenerating: false,
+    isSuccess: false
+  });
 
   // Auto-check for updates on launch (silent background check)
   useEffect(() => {
@@ -829,6 +273,17 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
+    // Browser-only UI preview on the Vite dev server (no Tauri backend available).
+    // `import.meta.env.DEV` is replaced with `false` in production builds, so this
+    // branch is stripped from the shipped app; the Rust side still enforces the license.
+    if (import.meta.env.DEV && typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
+      setIsVerifyingLicense(false);
+      setIsLicensed(true);
+      isLicensedRef.current = true;
+      setLicensedClientName("معاينة المتصفح (وضع التطوير)");
+      return;
+    }
+
     // 1. Instant local verification on startup (0ms, offline-safe)
     invoke<{ is_licensed: boolean; client_name: string | null; message: string }>("check_license_status")
       .then((status) => {
@@ -944,7 +399,60 @@ export const App: React.FC = () => {
   }, [isChurchLocked, lockedChurchName]);
 
   const [activePage, setActivePage] = useState<number>(1);
-  const [scale, setScale] = useState<number>(1.0);
+  const [scale, setScaleState] = useState<number>(() => {
+    try {
+      const saved = parseFloat(localStorage.getItem("church_care_zoom") || "");
+      if (Number.isFinite(saved)) return clampZoom(saved);
+    } catch {}
+    return 1.0;
+  });
+  const setScale = (next: number | ((prev: number) => number)) => {
+    setScaleState((prev) => {
+      const value = clampZoom(typeof next === "function" ? next(prev) : next);
+      try {
+        localStorage.setItem("church_care_zoom", String(value));
+      } catch {}
+      return value;
+    });
+  };
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  // Tracks the scroll container element itself so the wheel listener re-attaches whenever
+  // the workspace remounts (e.g. after leaving the coordinate studio or re-activation).
+  const [mainScrollEl, setMainScrollEl] = useState<HTMLElement | null>(null);
+  const setMainScrollNode = useCallback((el: HTMLElement | null) => {
+    mainScrollRef.current = el;
+    setMainScrollEl(el);
+  }, []);
+  // Zoom so the current page fills the available width of the workspace
+  const fitPageToWidth = () => {
+    const main = mainScrollRef.current;
+    const pageEl = main?.querySelector<HTMLElement>("[data-document-page]");
+    if (!main || !pageEl) return;
+    const pageWidth = parseFloat(pageEl.style.width) || 820;
+    const styles = getComputedStyle(main);
+    const available = main.clientWidth - parseFloat(styles.paddingLeft) - parseFloat(styles.paddingRight) - 8;
+    setScale(Math.floor((available / pageWidth) * 100) / 100);
+  };
+
+  // Ctrl/Cmd + mouse wheel (or trackpad pinch) zooms the document
+  useEffect(() => {
+    const main = mainScrollEl;
+    if (!main) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const step = Math.max(-0.1, Math.min(0.1, -e.deltaY * 0.002));
+      setScaleState((prev) => {
+        const value = clampZoom(prev + step);
+        try {
+          localStorage.setItem("church_care_zoom", String(value));
+        } catch {}
+        return value;
+      });
+    };
+    main.addEventListener("wheel", onWheel, { passive: false });
+    return () => main.removeEventListener("wheel", onWheel);
+  }, [mainScrollEl]);
   const [appMode, setAppMode] = useState<"form" | "studio">("form");
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const [ribbonCollapsed, setRibbonCollapsed] = useState<boolean>(false);
@@ -971,11 +479,39 @@ export const App: React.FC = () => {
   }, [toolsMenuOpen, pagesMenuOpen]);
 
   // Toast Notification
-  const [toast, setToast] = useState<{ message: string; type: "success" | "info" | "error" } | null>(null);
-  const showToast = (message: string, type: "success" | "info" | "error" = "success") => {
-    setToast({ message, type });
-    setTimeout(() => setToast(null), 3500);
+  const [toast, setToast] = useState<{ id: number; message: string; type: "success" | "info" | "error" } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dismissToast = () => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = null;
+    setToast(null);
   };
+  const showToast = (message: string, type: "success" | "info" | "error" = "success") => {
+    // Restart the timer so an earlier toast's timeout never hides a newer message early.
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ id: Date.now(), message, type });
+    // Errors stay longer so there is time to read them.
+    toastTimerRef.current = setTimeout(() => setToast(null), type === "error" ? 6000 : 3500);
+  };
+
+  // Promise-based in-app confirmation dialog (replaces window.confirm)
+  const [confirmState, setConfirmState] = useState<(ConfirmOptions & { resolve: (ok: boolean) => void }) | null>(null);
+  const askConfirm = (options: ConfirmOptions) =>
+    new Promise<boolean>((resolve) => setConfirmState({ ...options, resolve }));
+
+  // Warm the template page images in the background so switching pages paints instantly.
+  useEffect(() => {
+    const warm = () => {
+      for (const src of Object.values(TEMPLATE_IMAGES)) {
+        const img = new Image();
+        img.src = src;
+        img.decode?.().catch(() => {});
+      }
+    };
+    const w = window as Window & { requestIdleCallback?: (cb: () => void) => number };
+    if (w.requestIdleCallback) w.requestIdleCallback(warm);
+    else setTimeout(warm, 1500);
+  }, []);
 
   // Active File Path Tracking for Instant Saving
   const [currentFilePath, setCurrentFilePath] = useState<string | null>(null);
@@ -984,7 +520,9 @@ export const App: React.FC = () => {
   const dataRef = useRef<CaseStudyData>(data);
   const currentFilePathRef = useRef<string | null>(currentFilePath);
   const isInitialMount = useRef<boolean>(true);
-  const lastSavedJsonRef = useRef<string>("");
+  // The last case object written by auto-save. Updates are immutable, so comparing object
+  // identity tells us whether anything changed without re-serializing MBs of embedded images.
+  const lastSavedDataRef = useRef<CaseStudyData | null>(null);
 
   useEffect(() => {
     dataRef.current = data;
@@ -994,34 +532,128 @@ export const App: React.FC = () => {
     currentFilePathRef.current = currentFilePath;
   }, [currentFilePath]);
 
-  // Restore active case session with high-resolution images from IndexedDB on startup
+  // Current stable record ID for library tracking
+  const currentCaseId = useMemo(() => {
+    return generateCaseRecordId(data, currentFilePath);
+  }, [data, currentFilePath]);
+
+  // Startup: restore the active case session (with high-resolution images) from IndexedDB, then
+  // offer the emergency draft only if it holds something the restored session does not
+  // (e.g. after a crash before the last auto-save). Otherwise the draft is discarded silently,
+  // so the recovery dialog no longer appears after every normal restart.
   useEffect(() => {
-    loadSessionFromIndexedDB()
-      .then((saved) => {
+    let cancelled = false;
+    (async () => {
+      let restored: CaseStudyData | null = null;
+      try {
+        const saved = await loadSessionFromIndexedDB();
         if (saved) {
           if (isMockTestData(saved)) {
             console.info("Purging legacy sample/mock test data from IndexedDB session");
             clearSessionFromIndexedDB().catch((err) => console.warn("Clear error:", err));
-            return;
+          } else if (!cancelled) {
+            restored = sanitizeAndMergeCaseData(saved);
+            setData(restored);
+            lastSavedDataRef.current = restored;
           }
-          const sanitized = sanitizeAndMergeCaseData(saved);
-          setData(sanitized);
-          try {
-            lastSavedJsonRef.current = JSON.stringify(sanitized);
-          } catch {}
         }
-      })
-      .catch((e) => console.warn("Failed to load IndexedDB session:", e));
+      } catch (e) {
+        console.warn("Failed to load IndexedDB session:", e);
+      }
+
+      try {
+        const draft = await getEmergencyDraft();
+        if (cancelled || !draft || !isDraftWorthRecovering(draft)) return;
+        const current = restored || dataRef.current;
+        if (isSameCaseContent(draft.data, current)) {
+          clearEmergencyDraft().catch(() => {});
+          return;
+        }
+        setRecoveryDraft(draft);
+        setShowRecoveryModal(true);
+      } catch (err) {
+        console.warn("Failed to check emergency draft:", err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  // 🛡️ Periodic Auto-Recovery Draft Saver (Every 60 seconds in the background)
+  useEffect(() => {
+    const draftInterval = setInterval(async () => {
+      if (isMockTestData(dataRef.current)) return;
+      try {
+        await saveEmergencyDraft(dataRef.current, currentFilePathRef.current);
+      } catch (err) {
+        console.warn("Auto-recovery draft warning:", err);
+      }
+    }, 60000);
+
+    return () => clearInterval(draftInterval);
+  }, []);
+
+  const handleRestoreRecoveryDraft = () => {
+    if (recoveryDraft) {
+      const sanitized = sanitizeAndMergeCaseData(recoveryDraft.data);
+      if (isChurchLocked && lockedChurchName) {
+        sanitized.page1.church_name = lockedChurchName;
+      }
+      setData(sanitized);
+      if (recoveryDraft.filePath) {
+        setCurrentFilePath(recoveryDraft.filePath);
+      }
+      safeSaveToLocalStorage(sanitized);
+      setHasUnsavedChanges(true);
+      setActivePage(1);
+      setShowRecoveryModal(false);
+      const headName = recoveryDraft.headName || "المسودة المستعادة";
+      showToast(`تمت استعادة مسودة الجلسة بنجاح (${headName})`, "success");
+      clearEmergencyDraft().catch(() => {});
+    }
+  };
+
+  const handleDiscardRecoveryDraft = () => {
+    clearEmergencyDraft().catch(() => {});
+    setShowRecoveryModal(false);
+    showToast("تم إلغاء واستبعاد المسودة السابقة", "info");
+  };
+
+  const handleSelectRecentCase = (caseData: any, filePath?: string | null) => {
+    const sanitized = sanitizeAndMergeCaseData(caseData);
+    if (isChurchLocked && lockedChurchName) {
+      sanitized.page1.church_name = lockedChurchName;
+    }
+    setData(sanitized);
+    setCurrentFilePath(filePath || null);
+    safeSaveToLocalStorage(sanitized);
+    setHasUnsavedChanges(false);
+    setActivePage(1);
+    setShowRecentCasesModal(false);
+    clearEmergencyDraft().catch(() => {});
+
+    const headName = getHeadOfHouseholdName(sanitized) || "الحالة";
+    showToast(`تم فتح حالة (${headName}) بنجاح`, "success");
+  };
+
+  const handleOpenBatchWithCases = (selectedCases: RecentCaseRecord[]) => {
+    setShowRecentCasesModal(false);
+    setBatchInitialCases(selectedCases);
+    setShowBatchExportModal(true);
+  };
 
   // 🔄 Continuous AutoSave Effect: debounced (800ms) syncs changes to IndexedDB & localStorage
   // Protects user work in case of sudden unexpected app exit or crash ("في حالة البرنامج قفل مره واحدة")
   useEffect(() => {
     if (isInitialMount.current) {
       isInitialMount.current = false;
-      try {
-        lastSavedJsonRef.current = JSON.stringify(data);
-      } catch {}
+      lastSavedDataRef.current = data;
+      return;
+    }
+
+    // Nothing changed since the last save (e.g. the session restore that just ran)
+    if (data === lastSavedDataRef.current) {
       return;
     }
 
@@ -1034,15 +666,9 @@ export const App: React.FC = () => {
 
     const timer = setTimeout(async () => {
       try {
-        const currentJson = JSON.stringify(data);
-        if (currentJson === lastSavedJsonRef.current) {
-          setHasUnsavedChanges(false);
-          return;
-        }
-
         setSaveStatus("جارٍ الحفظ التلقائي...");
         safeSaveToLocalStorage(data);
-        lastSavedJsonRef.current = currentJson;
+        lastSavedDataRef.current = data;
 
         // If an active file is open on disk, auto-save changes into it directly
         const isTauri =
@@ -1054,6 +680,7 @@ export const App: React.FC = () => {
             const { invoke } = await import("@tauri-apps/api/core");
             const jsonStr = JSON.stringify(data, null, 2);
             await invoke("save_text_file", { path: currentFilePathRef.current, content: jsonStr });
+            saveCaseToLibrary(data, currentFilePathRef.current).catch(console.warn);
           } catch (fileErr) {
             console.warn("Auto-save to disk file warning:", fileErr);
           }
@@ -1102,33 +729,15 @@ export const App: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Master Default Document Layout with version synchronization
-  const MASTER_LAYOUT_VERSION = "2026.09.16-p4-larger-fonts-v11";
-  const [layout, setLayout] = useState<DocumentLayout>(() => {
-    try {
-      const storedVersion = localStorage.getItem("church_care_doc_layout_version");
-      if (storedVersion === MASTER_LAYOUT_VERSION) {
-        const saved = localStorage.getItem("church_care_doc_layout");
-        if (saved) return JSON.parse(saved);
-      } else {
-        localStorage.setItem("church_care_doc_layout_version", MASTER_LAYOUT_VERSION);
-        localStorage.setItem("church_care_doc_layout", JSON.stringify(DEFAULT_DOCUMENT_LAYOUT));
-        return DEFAULT_DOCUMENT_LAYOUT;
-      }
-    } catch (e) {
-      console.error("Failed to load saved layout from localStorage:", e);
-    }
-    return DEFAULT_DOCUMENT_LAYOUT;
-  });
+  // Document layout (field positions), versioned and shared with batch export
+  const [layout, setLayout] = useState<DocumentLayout>(loadActiveLayout);
 
   const handleSaveLayout = (newLayout: DocumentLayout) => {
     setLayout(newLayout);
-    try {
-      localStorage.setItem("church_care_doc_layout_version", MASTER_LAYOUT_VERSION);
-      localStorage.setItem("church_care_doc_layout", JSON.stringify(newLayout));
+    if (saveActiveLayout(newLayout)) {
       showToast("تم حفظ إحداثيات وتصميم الحقول بنجاح!");
-    } catch (e) {
-      console.error("Failed to save layout to localStorage:", e);
+    } else {
+      showToast("تعذر حفظ إحداثيات الحقول", "error");
     }
   };
 
@@ -1143,99 +752,10 @@ export const App: React.FC = () => {
   } | null>(null);
 
   const handleUpdate = (updated: Partial<CaseStudyData>) => {
-    setData((prev) => {
-      let next = { ...prev, ...updated };
-      if (isChurchLocked && lockedChurchName && next.page1) {
-        next.page1 = {
-          ...next.page1,
-          church_name: lockedChurchName
-        };
-      }
-      const hasPage4RelatedChanges = Boolean(
-        updated.page4 ||
-        updated.page2?.husband?.salary !== undefined ||
-        updated.page2?.wife?.salary !== undefined ||
-        Object.keys(updated).some((k) => k.startsWith("الدخل الشهري"))
-      );
-      if (hasPage4RelatedChanges && next.page4) {
-        next.page4 = recalculatePage4Totals(next.page4, next);
-      }
-
-      // Automatically propagate Head of Household to Page 6 when Page 2 data changes
-      if (updated.page2) {
-        const computedHead = getHeadOfHouseholdName(next);
-        if (computedHead && next.page6) {
-          next.page6 = {
-            ...next.page6,
-            family_head: computedHead
-          };
-        }
-      }
-
-      // Automatically mirror/propagate Page 1 IDs into Page 6 (سجل الصرف) and duplicate ledgers
-      if (updated.page1) {
-        const p1 = next.page1;
-        next.page6 = {
-          ...next.page6,
-          church_records_id: p1.church_study_id || next.page6?.church_records_id || "",
-          cathedral_care_id: p1.cathedral_care_id || next.page6?.cathedral_care_id || "",
-          church_membership_id: p1.church_membership_id || next.page6?.church_membership_id || ""
-        };
-
-        if (next.extra_pages) {
-          next.extra_pages = next.extra_pages.map((ep) => {
-            if (ep.type === "duplicated_ledger") {
-              const currentP6Data = ep.page6Data || {};
-              return {
-                ...ep,
-                page6Data: {
-                  ...currentP6Data,
-                  church_records_id: p1.church_study_id || currentP6Data.church_records_id || "",
-                  cathedral_care_id: p1.cathedral_care_id || currentP6Data.cathedral_care_id || "",
-                  church_membership_id: p1.church_membership_id || currentP6Data.church_membership_id || ""
-                }
-              };
-            }
-            return ep;
-          });
-        }
-      }
-
-      // Automatically propagate Head of Household to Page 6 if not manually overridden or when spouse status changed
-      const spouseStatusChanged =
-        (updated.page2?.husband?.status !== undefined && updated.page2.husband.status !== prev.page2?.husband?.status) ||
-        (updated.page2?.wife?.status !== undefined && updated.page2.wife.status !== prev.page2?.wife?.status);
-      const head = getHeadOfHouseholdName(next);
-      const prevHead = getHeadOfHouseholdName(prev);
-
-      if (head && (spouseStatusChanged || !next.page6?.family_head || next.page6.family_head === prevHead)) {
-        next.page6 = {
-          ...next.page6,
-          family_head: head
-        };
-      }
-
-      // Also propagate head to any duplicated ledger extra pages
-      if (head && next.extra_pages) {
-        next.extra_pages = next.extra_pages.map((ep) => {
-          if (ep.type === "duplicated_ledger") {
-            const currentP6Data = ep.page6Data || {};
-            if (spouseStatusChanged || !currentP6Data.family_head || currentP6Data.family_head === prevHead) {
-              return {
-                ...ep,
-                page6Data: {
-                  ...currentP6Data,
-                  family_head: head
-                }
-              };
-            }
-          }
-          return ep;
-        });
-      }
-
-      return next;
-    });
+    // Merge + re-derive page 4 totals and page 6 links (see utils/caseData.ts → applyCaseUpdate)
+    setData((prev) =>
+      applyCaseUpdate(prev, updated, { lockedChurchName: isChurchLocked ? lockedChurchName : null })
+    );
     setHasUnsavedChanges(true);
     setSaveStatus("تعديلات غير محفوظة (Ctrl+S للحفظ)");
   };
@@ -1360,22 +880,6 @@ export const App: React.FC = () => {
   };
 
   // Safe path value reader
-  const getValueByPath = (obj: any, path: string): any => {
-    if (!path || !obj) return "";
-    if (path === "page6.family_head" || path === "page6.head_name") {
-      if (obj.page6?.family_head) return obj.page6.family_head;
-      const head = getHeadOfHouseholdName(obj);
-      if (head) return head;
-    }
-    if (obj[path] !== undefined && obj[path] !== null && obj[path] !== "") return obj[path];
-    const parts = path.replace(/\[/g, ".").replace(/\]/g, "").split(".").filter(Boolean);
-    let current = obj;
-    for (const part of parts) {
-      if (current == null) return "";
-      current = current[part];
-    }
-    return current ?? "";
-  };
 
   // Real-time National ID Validation across all pages
   const validationErrors = useMemo(() => {
@@ -1444,6 +948,8 @@ export const App: React.FC = () => {
         await invoke("save_text_file", { path: currentFilePath, content: jsonStr });
 
         safeSaveToLocalStorage(data);
+        saveCaseToLibrary(data, currentFilePath).catch(console.warn);
+        clearEmergencyDraft().catch(console.warn);
         setHasUnsavedChanges(false);
         const fileName = currentFilePath.split(/[\/\\]/).pop() || currentFilePath;
         const now = new Date();
@@ -1466,6 +972,8 @@ export const App: React.FC = () => {
     // Web Fallback
     try {
       safeSaveToLocalStorage(data);
+      saveCaseToLibrary(data, null).catch(console.warn);
+      clearEmergencyDraft().catch(console.warn);
       setHasUnsavedChanges(false);
       const now = new Date();
       const timeStr = now.toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit" });
@@ -1520,6 +1028,8 @@ export const App: React.FC = () => {
 
         setCurrentFilePath(normalizedChosenPath);
         safeSaveToLocalStorage(data);
+        saveCaseToLibrary(data, normalizedChosenPath).catch(console.warn);
+        clearEmergencyDraft().catch(console.warn);
         setHasUnsavedChanges(false);
         const fileName = normalizedChosenPath.split(/[\/\\]/).pop() || normalizedChosenPath;
         const imgCount = countEmbeddedImages(data);
@@ -1546,6 +1056,8 @@ export const App: React.FC = () => {
       URL.revokeObjectURL(url);
 
       safeSaveToLocalStorage(data);
+      saveCaseToLibrary(data, defaultFileName).catch(console.warn);
+      clearEmergencyDraft().catch(console.warn);
       setHasUnsavedChanges(false);
       const imgCount = countEmbeddedImages(data);
       setSaveStatus(`تم حفظ ملف .${ext}`);
@@ -1591,19 +1103,81 @@ export const App: React.FC = () => {
       }
     }
 
+    const headName = getHeadOfHouseholdName(data) || "الحالة";
+
+    // 🚀 Open high-end loading modal immediately: blocks freezing & shows live progress
+    setExportModalState({
+      isOpen: true,
+      isGenerating: true,
+      isSuccess: false,
+      caseName: headName,
+      outputPath: chosenPath,
+      errorMessage: null
+    });
+
+    const startTime = performance.now();
     const res = await generatePdf(data, chosenPath, undefined, layout);
+    const elapsed = Math.round(performance.now() - startTime);
+
     if (res.status === "success") {
+      setExportModalState({
+        isOpen: true,
+        isGenerating: false,
+        isSuccess: true,
+        caseName: headName,
+        outputPath: res.outputPath || chosenPath,
+        elapsedMs: elapsed,
+        fileSizeBytes: res.sizeBytes,
+        errorMessage: null
+      });
       showToast(`تم تصدير ملف الـ PDF بنجاح بدقة طباعة 300 DPI في: ${chosenPath}`, "success");
     } else {
+      setExportModalState({
+        isOpen: true,
+        isGenerating: false,
+        isSuccess: false,
+        caseName: headName,
+        outputPath: chosenPath,
+        errorMessage: res.errorMessage || "حدث خطأ أثناء تصدير الملف"
+      });
       showToast(res.errorMessage || "حدث خطأ أثناء تصدير الملف", "error");
     }
   };
 
-  // Keyboard Shortcuts (Ctrl+S: Save, Ctrl+Shift+S: Save As, Ctrl+O: Open, Arrow keys: page navigation)
+  // Keyboard Shortcuts (Ctrl+S: Save, Ctrl+Shift+S: Save As, Ctrl+O: Open, Ctrl+H: Case Library, Ctrl+Shift+P: Batch Export, Arrow keys: page navigation)
+  // The listener is bound once and always calls the latest handler, so shortcuts never act
+  // on stale state (e.g. Ctrl+S right after "Save As" must save into the newly chosen file).
+  const keyDownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
   useEffect(() => {
+    const listener = (e: KeyboardEvent) => keyDownHandlerRef.current(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
+  {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
       const isInput = target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT";
+
+      // Escape closes the topmost dismissible overlay
+      if (e.key === "Escape") {
+        if (cropperModal.isOpen || confirmState || showBatchExportModal) return; // these handle their own closing
+        if (showAboutModal) {
+          setShowAboutModal(false);
+        } else if (showRecentCasesModal) {
+          setShowRecentCasesModal(false);
+        } else if (exportModalState.isOpen && !exportModalState.isGenerating) {
+          setExportModalState((prev) => ({ ...prev, isOpen: false }));
+        } else if (validationAlert) {
+          setValidationAlert(null);
+        } else if (toast) {
+          dismissToast();
+        } else {
+          return;
+        }
+        e.preventDefault();
+        return;
+      }
 
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
@@ -1623,14 +1197,54 @@ export const App: React.FC = () => {
         return;
       }
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "p") {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setShowBatchExportModal(true);
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "p") {
         e.preventDefault();
         handleExport();
         return;
       }
 
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "h") {
+        e.preventDefault();
+        setShowRecentCasesModal(true);
+        return;
+      }
+
+      // Zoom: Ctrl + / Ctrl - / Ctrl 0 (100%)
+      if ((e.metaKey || e.ctrlKey) && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        setScale((s) => s + 0.1);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && (e.key === "-" || e.key === "_")) {
+        e.preventDefault();
+        setScale((s) => s - 0.1);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "0") {
+        e.preventDefault();
+        setScale(1);
+        return;
+      }
+
+      // Ctrl+F1: collapse / expand the command ribbon (as in Word)
+      if ((e.metaKey || e.ctrlKey) && e.key === "F1") {
+        e.preventDefault();
+        setRibbonCollapsed((c) => !c);
+        return;
+      }
+
       if (!isInput) {
         const totalPages = 6 + (data.extra_pages?.length || 0);
+        const overlayOpen =
+          cropperModal.isOpen || confirmState || showAboutModal || showRecentCasesModal ||
+          showBatchExportModal || exportModalState.isOpen || showRecoveryModal;
+        if (overlayOpen) return;
         if (e.key === "ArrowLeft") {
           e.preventDefault();
           setActivePage((p) => Math.min(totalPages, p + 1));
@@ -1641,9 +1255,8 @@ export const App: React.FC = () => {
       }
     };
 
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [data, validationErrors]);
+    keyDownHandlerRef.current = handleKeyDown;
+  }
 
   // Explicit Open Case File Feature (فتح ملف دراسة الحالة .care أو .json)
   const handleOpenJson = async () => {
@@ -1695,6 +1308,8 @@ export const App: React.FC = () => {
         setData(sanitized);
         setCurrentFilePath(filePath);
         safeSaveToLocalStorage(sanitized);
+        saveCaseToLibrary(sanitized, filePath).catch(console.warn);
+        clearEmergencyDraft().catch(console.warn);
         setHasUnsavedChanges(false);
         setActivePage(1);
 
@@ -1728,6 +1343,8 @@ export const App: React.FC = () => {
           }
           setData(sanitized);
           safeSaveToLocalStorage(sanitized);
+          saveCaseToLibrary(sanitized, file.name).catch(console.warn);
+          clearEmergencyDraft().catch(console.warn);
           setHasUnsavedChanges(false);
           setActivePage(1);
 
@@ -1814,113 +1431,75 @@ export const App: React.FC = () => {
     };
   }, [data]);
 
-  // Duplicate Last Page Handler
-  const handleDuplicateLastPage = () => {
-    const nextTotal = 6 + (data.extra_pages?.length || 0) + 1;
-    let newExtraPage: ExtraPage;
-
-    if (!data.extra_pages || data.extra_pages.length === 0) {
-      newExtraPage = {
-        id: `duplicated_ledger_${Date.now()}`,
-        type: "duplicated_ledger",
-        title: `سجل الصرف (متابعة 2)`,
-        page6Data: {
-          ...data.page6,
-          from_date: "",
-          to_date: "",
-          aid_ledger: []
-        }
-      };
-    } else {
-      const lastExtra = data.extra_pages[data.extra_pages.length - 1];
-      if (lastExtra.type === "duplicated_ledger") {
-        newExtraPage = {
-          id: `duplicated_ledger_${Date.now()}`,
-          type: "duplicated_ledger",
-          title: `سجل الصرف (متابعة ${data.extra_pages.length + 2})`,
-          page6Data: {
-            ...lastExtra.page6Data,
-            from_date: "",
-            to_date: "",
-            aid_ledger: []
-          }
-        };
-      } else if (lastExtra.type === "id_cards") {
-        newExtraPage = {
-          id: `id_cards_${Date.now()}`,
-          type: "id_cards",
-          title: `صفحة البطايق (${data.extra_pages.length + 1})`,
-          images: Array(8).fill(undefined),
-          labels: [
-            "بطاقة 1 (الوجه)", "بطاقة 1 (الظهر)",
-            "بطاقة 2 (الوجه)", "بطاقة 2 (الظهر)",
-            "بطاقة 3 (الوجه)", "بطاقة 3 (الظهر)",
-            "بطاقة 4 (الوجه)", "بطاقة 4 (الظهر)"
-          ]
-        };
-      } else {
-        newExtraPage = {
-          id: `birth_certs_${Date.now()}`,
-          type: "birth_certs",
-          title: `شهادات الميلاد (${data.extra_pages.length + 1})`,
-          images: [undefined, undefined],
-          labels: ["شهادة 1", "شهادة 2"]
-        };
-      }
-    }
-
-    const updated = [...(data.extra_pages || []), newExtraPage];
-    setData((prev) => ({ ...prev, extra_pages: updated }));
-    setActivePage(nextTotal);
+  // Extra pages are inserted into their own group so the order is always:
+  // monthly ledgers → ID cards → birth certificates (in the app and in the PDF).
+  const addExtraPage = (createPage: (current: CaseStudyData) => ExtraPage, message: (pageNo: number) => string) => {
+    const page = createPage(data);
+    const { index } = insertExtraPage(data.extra_pages, page);
+    setData((prev) => ({ ...prev, extra_pages: insertExtraPage(prev.extra_pages, page).pages }));
+    const pageNo = extraIndexToPageNumber(index);
+    setActivePage(pageNo);
     setHasUnsavedChanges(true);
-    showToast(`تمت إضافة وتكرار صفحة جديدة (صفحة ${nextTotal}) بنجاح!`, "success");
+    showToast(message(pageNo), "success");
   };
+
+  // "تكرار سجل الصرف": always adds a new monthly ledger page (never copies another page type)
+  const handleDuplicateLastPage = () =>
+    addExtraPage(createLedgerPage, (n) => `تمت إضافة سجل صرف جديد لشهر جديد (صفحة ${n}) بنجاح!`);
 
   // Add ID Cards Page (Vertical, 8 boxes)
-  const handleAddIdCardsPage = () => {
-    const nextTotal = 6 + (data.extra_pages?.length || 0) + 1;
-    const newPage: ExtraIdCardsPage = {
-      id: `id_cards_${Date.now()}`,
-      type: "id_cards",
-      title: "صفحة البطايق",
-      images: Array(8).fill(undefined),
-      labels: [
-        "بطاقة 1 (الوجه)", "بطاقة 1 (الظهر)",
-        "بطاقة 2 (الوجه)", "بطاقة 2 (الظهر)",
-        "بطاقة 3 (الوجه)", "بطاقة 3 (الظهر)",
-        "بطاقة 4 (الوجه)", "بطاقة 4 (الظهر)"
-      ]
-    };
-    const updated = [...(data.extra_pages || []), newPage];
-    setData((prev) => ({ ...prev, extra_pages: updated }));
-    setActivePage(nextTotal);
-    setHasUnsavedChanges(true);
-    showToast(`تمت إضافة صفحة البطايق (8 بطاقات - رأسي) برقم ${nextTotal}!`, "success");
-  };
+  const handleAddIdCardsPage = () =>
+    addExtraPage((d) => createIdCardsPage(d.extra_pages), (n) => `تمت إضافة صفحة البطايق (8 بطاقات - رأسي) برقم ${n}!`);
 
   // Add Birth Certificates Page (Portrait A4, 2 stacked boxes)
-  const handleAddBirthCertsPage = () => {
-    const nextTotal = 6 + (data.extra_pages?.length || 0) + 1;
-    const newPage: ExtraBirthCertsPage = {
-      id: `birth_certs_${Date.now()}`,
-      type: "birth_certs",
-      title: "شهادات الميلاد",
-      images: [undefined, undefined],
-      labels: ["شهادة 1", "شهادة 2"]
-    };
-    const updated = [...(data.extra_pages || []), newPage];
-    setData((prev) => ({ ...prev, extra_pages: updated }));
-    setActivePage(nextTotal);
-    setHasUnsavedChanges(true);
-    showToast(`تمت إضافة صفحة شهادات الميلاد برقم ${nextTotal}!`, "success");
+  const handleAddBirthCertsPage = () =>
+    addExtraPage((d) => createBirthCertsPage(d.extra_pages), (n) => `تمت إضافة صفحة شهادات الميلاد برقم ${n}!`);
+
+  // Start a new, empty case study (asks first)
+  const handleNewCase = async () => {
+    const headName = getHeadOfHouseholdName(data);
+    const ok = await askConfirm({
+      title: "بدء بحث جديد فارغ؟",
+      message: (
+        <>
+          سيتم تفريغ كافة الحقول{headName ? <> الخاصة بحالة <b className="text-amber-300">{headName}</b></> : null} والبدء باستمارة فارغة.
+          {currentFilePath
+            ? " التعديلات محفوظة تلقائياً في ملف الحالة المفتوح."
+            : " هذه الحالة غير محفوظة في ملف، يُفضل حفظها أولاً (Ctrl+S) إذا كنت ترغب بالاحتفاظ بها."}
+        </>
+      ),
+      confirmLabel: "تفريغ والبدء من جديد",
+      tone: "danger"
+    });
+    if (!ok) return;
+    const newEmpty = getCleanInitialState(isChurchLocked && lockedChurchName ? lockedChurchName : null);
+    setData(newEmpty);
+    setCurrentFilePath(null);
+    setActivePage(1);
+    safeSaveToLocalStorage(newEmpty);
+    await clearSessionFromIndexedDB().catch((err) => console.warn("Clear session error:", err));
+    await clearEmergencyDraft().catch((err) => console.warn("Clear draft error:", err));
+    setHasUnsavedChanges(false);
+    setSaveStatus("بحث جديد فارغ");
+    showToast("تم تفريغ كافة الحقول والبدء ببحث جديد فارغ بنجاح", "info");
   };
 
   // Delete Extra Page
-  const handleDeleteExtraPage = (extraPageIndex: number) => {
-    if (!window.confirm("هل أنت متأكد من رغبتك في حذف هذه الصفحة؟")) return;
-    const updated = [...(data.extra_pages || [])];
-    updated.splice(extraPageIndex, 1);
-    setData((prev) => ({ ...prev, extra_pages: updated }));
+  const handleDeleteExtraPage = async (extraPageIndex: number) => {
+    const target = data.extra_pages?.[extraPageIndex];
+    const ok = await askConfirm({
+      title: `حذف الصفحة ${7 + extraPageIndex}${target?.title ? ` (${target.title})` : ""}؟`,
+      message: "سيتم حذف هذه الصفحة الإضافية وكل ما بها من بيانات أو صور من الاستمارة الحالية.",
+      confirmLabel: "حذف الصفحة",
+      tone: "danger"
+    });
+    if (!ok) return;
+    setData((prev) => {
+      const updated = [...(prev.extra_pages || [])];
+      updated.splice(extraPageIndex, 1);
+      return { ...prev, extra_pages: updated };
+    });
+    const updated = (data.extra_pages || []).filter((_, i) => i !== extraPageIndex);
     setActivePage((prev) => Math.max(1, Math.min(prev, 6 + updated.length)));
     setHasUnsavedChanges(true);
     showToast("تم حذف الصفحة الإضافية بنجاح", "info");
@@ -2086,6 +1665,26 @@ export const App: React.FC = () => {
             <Save className="w-3.5 h-3.5 text-amber-400" />
           </button>
 
+          {/* Quick Recent Cases Button */}
+          <button
+            type="button"
+            onClick={() => setShowRecentCasesModal(true)}
+            className="p-1 rounded hover:bg-slate-800 text-slate-300 hover:text-indigo-400 transition-colors cursor-pointer"
+            title="مكتبة الحالات السريعة (Ctrl+H)"
+          >
+            <FolderClock className="w-3.5 h-3.5 text-indigo-400" />
+          </button>
+
+          {/* Quick Batch Export Button */}
+          <button
+            type="button"
+            onClick={() => setShowBatchExportModal(true)}
+            className="p-1 rounded hover:bg-slate-800 text-slate-300 hover:text-amber-400 transition-colors cursor-pointer"
+            title="طباعة وتصدير مجمّع بدفعات PDF (Ctrl+Shift+P)"
+          >
+            <Printer className="w-3.5 h-3.5 text-amber-400" />
+          </button>
+
           {/* Auto-save status indicator */}
           <div className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-slate-950/70 border border-slate-800 text-[10px] text-slate-400 font-medium">
             <span className={`w-1.5 h-1.5 rounded-full ${hasUnsavedChanges ? "bg-amber-400 animate-pulse" : "bg-emerald-400"}`} />
@@ -2165,6 +1764,19 @@ export const App: React.FC = () => {
                 >
                   <Icon className={`w-3.5 h-3.5 ${isActive ? "text-amber-400" : "text-slate-400"}`} />
                   <span>{p.title}</span>
+                  {p.id <= 6 && (
+                    <span
+                      aria-label={`اكتمال الصفحة ${pageStats.pages[p.id - 1]}%`}
+                      title={`اكتمال الصفحة ${pageStats.pages[p.id - 1]}%`}
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                        pageStats.pages[p.id - 1] >= 100
+                          ? "bg-emerald-400"
+                          : pageStats.pages[p.id - 1] >= 50
+                            ? "bg-amber-400"
+                            : "bg-slate-600"
+                      }`}
+                    />
+                  )}
                 </button>
               );
             })}
@@ -2207,7 +1819,7 @@ export const App: React.FC = () => {
                   disabled={isGenerating}
                   onClick={handleExport}
                   className="group relative flex flex-col items-center justify-center px-4 py-1 rounded-xl bg-gradient-to-b from-amber-400 via-amber-300 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-slate-950 font-extrabold shadow-md shadow-amber-500/25 ring-1 ring-amber-300/70 cursor-pointer active:scale-95 transition-all disabled:opacity-50 h-[48px] min-w-[85px]"
-                  title="تصدير استمارة البحث كاملة كملف PDF عالي الدقة (300 DPI) مع تحديد مجلد الحفظ (Browse)"
+                  title="تصدير استمارة البحث كاملة كملف PDF عالي الدقة (300 DPI) مع تحديد مجلد الحفظ (Browse) (Ctrl+P)"
                 >
                   <div className="flex items-center gap-1">
                     <FileDown className={`w-4 h-4 text-slate-950 ${isGenerating ? "animate-bounce" : "group-hover:-translate-y-0.5 transition-transform"}`} />
@@ -2220,7 +1832,31 @@ export const App: React.FC = () => {
                   </span>
                 </button>
 
-                {/* 2. Save .care (Browse) */}
+                {/* 2. Batch Export / Merge (طباعة مجمعة) */}
+                <button
+                  type="button"
+                  onClick={() => setShowBatchExportModal(true)}
+                  className="group flex flex-col items-center justify-center px-3 py-1 rounded-xl bg-slate-900/80 hover:bg-amber-950/40 text-slate-200 hover:text-amber-300 border border-slate-800 hover:border-amber-500/50 cursor-pointer transition-all active:scale-95 h-[48px] min-w-[76px]"
+                  title="طباعة وتصدير مجمّع لعدة ملفات دراسة حالة في ملف PDF واحد للجنة (Ctrl+Shift+P)"
+                >
+                  <Printer className="w-4 h-4 text-amber-400 group-hover:scale-110 transition-transform" />
+                  <span className="text-[10.5px] font-bold mt-0.5 whitespace-nowrap">طباعة مجمعة</span>
+                  <span className="text-[8.5px] text-slate-400 group-hover:text-amber-300/80 -mt-0.5 whitespace-nowrap">(Batch PDF)</span>
+                </button>
+
+                {/* 3. Case Library (مكتبة الحالات) */}
+                <button
+                  type="button"
+                  onClick={() => setShowRecentCasesModal(true)}
+                  className="group flex flex-col items-center justify-center px-3 py-1 rounded-xl bg-slate-900/80 hover:bg-indigo-950/40 text-slate-200 hover:text-indigo-300 border border-slate-800 hover:border-indigo-500/50 cursor-pointer transition-all active:scale-95 h-[48px] min-w-[76px]"
+                  title="مدير الحالات السريع: فتح والبحث في آخر الحالات المعدلة بالاسم والرقم القومي وكود الرعاية (Ctrl+H)"
+                >
+                  <FolderClock className="w-4 h-4 text-indigo-400 group-hover:scale-110 transition-transform" />
+                  <span className="text-[10.5px] font-bold mt-0.5 whitespace-nowrap">مكتبة الحالات</span>
+                  <span className="text-[8.5px] text-slate-400 group-hover:text-indigo-300/80 -mt-0.5 whitespace-nowrap">(Ctrl+H)</span>
+                </button>
+
+                {/* 4. Save .care (Browse) */}
                 <button
                   type="button"
                   onClick={() => handleSaveAs(false)}
@@ -2232,7 +1868,7 @@ export const App: React.FC = () => {
                   <span className="text-[8.5px] text-slate-400 group-hover:text-emerald-300/80 -mt-0.5 whitespace-nowrap">(Browse)</span>
                 </button>
 
-                {/* 3. Open Study File (Ctrl+O) */}
+                {/* 5. Open Study File (Ctrl+O) */}
                 <button
                   type="button"
                   onClick={handleOpenJson}
@@ -2244,21 +1880,10 @@ export const App: React.FC = () => {
                   <span className="text-[8.5px] text-slate-400 group-hover:text-sky-300/80 -mt-0.5 whitespace-nowrap">(Ctrl+O)</span>
                 </button>
 
-                {/* 4. New Case Study (بحث جديد) */}
+                {/* 6. New Case Study (بحث جديد) */}
                 <button
                   type="button"
-                  onClick={async () => {
-                    if (window.confirm("هل أنت متأكد من رغبتك في تفريغ كافة الحقول والبدء ببحث جديد فارغ؟\n(يُفضل حفظ نسخة من الملف الحالي أولاً إذا كنت ترغب بالاحتفاظ ببياناته)")) {
-                      const newEmpty = getCleanInitialState(isChurchLocked && lockedChurchName ? lockedChurchName : null);
-                      setData(newEmpty);
-                      setCurrentFilePath(null);
-                      safeSaveToLocalStorage(newEmpty);
-                      await clearSessionFromIndexedDB().catch((err) => console.warn("Clear session error:", err));
-                      setHasUnsavedChanges(false);
-                      setSaveStatus("بحث جديد فارغ");
-                      showToast("تم تفريغ كافة الحقول والبدء ببحث جديد فارغ بنجاح", "info");
-                    }
-                  }}
+                  onClick={handleNewCase}
                   className="group flex flex-col items-center justify-center px-3 py-1 rounded-xl bg-slate-900/80 hover:bg-rose-950/40 text-slate-300 hover:text-rose-300 border border-slate-800 hover:border-rose-500/50 cursor-pointer transition-all active:scale-95 h-[48px] min-w-[72px]"
                   title="تفريغ كافة الحقول والبدء ببحث جديد فارغ"
                 >
@@ -2268,7 +1893,7 @@ export const App: React.FC = () => {
                 </button>
               </div>
               <span className="text-[9.5px] text-slate-400 text-center font-bold block pt-0.5 border-t border-slate-800/60 tracking-wide">
-                ملفات البحث والمستند
+                ملفات البحث والطباعة المجمعة
               </span>
             </div>
 
@@ -2385,6 +2010,39 @@ export const App: React.FC = () => {
                 </span>
               </div>
 
+              {/* Overall completion */}
+              <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-2">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-bold text-slate-300">اكتمال الاستمارة</span>
+                  <span className={`font-mono font-bold ${pageStats.overall >= 100 ? "text-emerald-400" : "text-amber-400"}`}>
+                    {pageStats.overall}%
+                  </span>
+                </div>
+                <div
+                  className="h-1.5 rounded-full bg-slate-800 overflow-hidden"
+                  role="progressbar"
+                  aria-valuenow={pageStats.overall}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label="نسبة اكتمال الاستمارة"
+                >
+                  <div
+                    className={`h-full rounded-full transition-[width] duration-500 ${pageStats.overall >= 100 ? "bg-emerald-400" : "bg-amber-400"}`}
+                    style={{ width: `${pageStats.overall}%` }}
+                  />
+                </div>
+                {validationErrors.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => navigateToError(validationErrors[0])}
+                    className="w-full flex items-center gap-1.5 text-[10.5px] font-bold text-rose-300 hover:text-rose-200 cursor-pointer"
+                  >
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>{validationErrors.length} رقم قومي يحتاج تصحيح — انقر للانتقال</span>
+                  </button>
+                )}
+              </div>
+
               {/* Pages Navigator Checklist */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between px-1">
@@ -2419,9 +2077,17 @@ export const App: React.FC = () => {
                           >
                             <Icon className="w-3.5 h-3.5" />
                           </div>
-                          <div className="truncate">
+                          <div className="truncate flex-1 min-w-0">
                             <div className="font-bold truncate text-xs">{p.title}</div>
                             <div className="text-[10px] text-slate-400 font-normal truncate">{p.sub}</div>
+                            {p.id <= 6 && (
+                              <div className="mt-1 h-1 rounded-full bg-slate-800 overflow-hidden" aria-hidden="true">
+                                <div
+                                  className={`h-full rounded-full ${pageStats.pages[p.id - 1] >= 100 ? "bg-emerald-400" : "bg-amber-400/80"}`}
+                                  style={{ width: `${pageStats.pages[p.id - 1]}%` }}
+                                />
+                              </div>
+                            )}
                           </div>
                         </button>
 
@@ -2490,6 +2156,18 @@ export const App: React.FC = () => {
                   <span>التنقل بين الصفحات:</span>
                   <span className="font-mono text-slate-300 text-[10px]">◀ ▶</span>
                 </div>
+                <div className="flex items-center justify-between">
+                  <span>الحقل التالي / السابق:</span>
+                  <kbd className="bg-slate-800 px-1.5 py-0.5 rounded text-amber-400 font-mono text-[10px]">Enter / Shift+Enter</kbd>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>تكبير / تصغير:</span>
+                  <kbd className="bg-slate-800 px-1.5 py-0.5 rounded text-amber-400 font-mono text-[10px]">Ctrl + عجلة الماوس</kbd>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span>إخفاء شريط الأوامر:</span>
+                  <kbd className="bg-slate-800 px-1.5 py-0.5 rounded text-amber-400 font-mono text-[10px]">Ctrl+F1</kbd>
+                </div>
               </div>
             </div>
           )}
@@ -2500,7 +2178,12 @@ export const App: React.FC = () => {
           {/* Toast Notification Banner */}
           {toast && (
             <div
-              className={`fixed top-28 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl shadow-2xl backdrop-blur-xl border flex items-center gap-2.5 text-xs font-bold animate-in fade-in slide-in-from-top-3 ${toast.type === "success"
+              key={toast.id}
+              role={toast.type === "error" ? "alert" : "status"}
+              aria-live={toast.type === "error" ? "assertive" : "polite"}
+              onClick={dismissToast}
+              title="انقر للإغلاق"
+              className={`fixed top-28 left-1/2 -translate-x-1/2 z-50 max-w-[min(640px,90vw)] px-4 py-2.5 rounded-2xl shadow-2xl backdrop-blur-xl border flex items-center gap-2.5 text-xs font-bold leading-5 cursor-pointer animate-in fade-in slide-in-from-top-3 ${toast.type === "success"
                 ? "bg-emerald-950/90 text-emerald-200 border-emerald-500"
                 : toast.type === "error"
                   ? "bg-rose-950/90 text-rose-200 border-rose-500"
@@ -2519,7 +2202,10 @@ export const App: React.FC = () => {
           )}
 
           {/* Main Canvas Container - ONLY this area scrolls when scrolling down */}
-          <main className="flex-1 min-h-0 overflow-y-auto overflow-x-auto py-6 px-4 md:px-8 flex flex-col items-center">
+          <main
+            ref={setMainScrollNode}
+            className="flex-1 min-h-0 overflow-y-auto overflow-x-auto py-6 px-4 md:px-8 flex flex-col items-center"
+          >
             {/* Validation Alert Banner */}
             {validationAlert && (
               <div className="w-full max-w-4xl mb-4 p-3 rounded-2xl bg-gradient-to-r from-rose-950/95 to-slate-900/95 text-white shadow-2xl border border-rose-500 flex items-center justify-between gap-3 animate-in fade-in slide-in-from-top-4 backdrop-blur-lg">
@@ -2616,8 +2302,8 @@ export const App: React.FC = () => {
             <span className="text-slate-400">{pages.length}</span>
           </div>
 
-          <div className="h-3.5 w-px bg-slate-800 hidden sm:block" />
-          <span className="hidden sm:inline text-slate-400">طباعة رسمية 300 DPI</span>
+          <div className="h-3.5 w-px bg-slate-800 hidden xl:block" />
+          <span className="hidden xl:inline text-slate-400">طباعة رسمية 300 DPI</span>
 
           <div className="h-3.5 w-px bg-slate-800 hidden md:block" />
           <div className="hidden md:flex items-center gap-1.5 text-slate-300 font-mono text-[10px] bg-slate-950/60 px-2 py-0.5 rounded border border-slate-800" title="مزامنة الحفظ التلقائي الفوري المستمر">
@@ -2651,7 +2337,7 @@ export const App: React.FC = () => {
             <span className="hidden sm:inline">السابقة</span>
           </button>
 
-          <span className="text-[11px] font-mono text-slate-400 px-2 font-bold max-w-[160px] truncate hidden md:inline">
+          <span className="text-[11px] font-mono text-slate-400 px-2 font-bold max-w-[160px] truncate hidden xl:inline">
             {pages[activePage - 1]?.title}
           </span>
 
@@ -2672,22 +2358,29 @@ export const App: React.FC = () => {
           <div className="flex items-center gap-1 bg-slate-950/70 p-0.5 rounded border border-slate-800">
             <button
               type="button"
-              onClick={() => setScale((s) => Math.max(0.6, s - 0.15))}
-              className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition-colors cursor-pointer"
-              title="تصغير (-)"
+              onClick={() => setScale((s) => s - 0.1)}
+              disabled={scale <= ZOOM_MIN}
+              className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-default"
+              title="تصغير (Ctrl -)"
             >
               <ZoomOut className="w-3.5 h-3.5" />
             </button>
 
-            <span className="font-mono text-[11px] text-amber-400 w-10 text-center font-bold">
+            <button
+              type="button"
+              onClick={() => setScale(1)}
+              className="font-mono text-[11px] text-amber-400 w-11 text-center font-bold rounded hover:bg-slate-800 cursor-pointer"
+              title="العودة إلى 100% (Ctrl 0) — يمكنك أيضاً التكبير بـ Ctrl + عجلة الماوس"
+            >
               {Math.round(scale * 100)}%
-            </span>
+            </button>
 
             <button
               type="button"
-              onClick={() => setScale((s) => Math.min(1.8, s + 0.15))}
-              className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition-colors cursor-pointer"
-              title="تكبير (+)"
+              onClick={() => setScale((s) => s + 0.1)}
+              disabled={scale >= ZOOM_MAX}
+              className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white transition-colors cursor-pointer disabled:opacity-30 disabled:cursor-default"
+              title="تكبير (Ctrl +)"
             >
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
@@ -2698,14 +2391,11 @@ export const App: React.FC = () => {
           <div className="hidden lg:flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setScale(0.85)}
-              className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-colors cursor-pointer ${Math.abs(scale - 0.85) < 0.05
-                ? "bg-amber-500 text-slate-950 font-bold"
-                : "text-slate-400 hover:text-white hover:bg-slate-800"
-                }`}
-              title="ملء الصفحة على الشاشة"
+              onClick={fitPageToWidth}
+              className="px-2 py-0.5 rounded text-[10px] font-semibold transition-colors cursor-pointer text-slate-400 hover:text-white hover:bg-slate-800"
+              title="ملاءمة الصفحة لعرض مساحة العمل"
             >
-              ملء الصفحة
+              ملاءمة العرض
             </button>
 
             <button
@@ -2790,6 +2480,66 @@ export const App: React.FC = () => {
               setShowActivationModal(false);
               showToast(`تم تحديث ترخيص البرنامج بنجاح (${clientName})!`, "success");
             }}
+          />
+        )}
+
+        {/* 6. RECENT CASES / CASE LIBRARY DRAWER MODAL */}
+        {showRecentCasesModal && (
+          <RecentCasesModal
+            isOpen={showRecentCasesModal}
+            onClose={() => setShowRecentCasesModal(false)}
+            onSelectCase={handleSelectRecentCase}
+            onOpenBatchWithCases={handleOpenBatchWithCases}
+            currentCaseId={currentCaseId}
+          />
+        )}
+
+        {/* 7. BATCH EXPORT & MERGE MODAL */}
+        {showBatchExportModal && (
+          <BatchExportModal
+            isOpen={showBatchExportModal}
+            onClose={() => {
+              setShowBatchExportModal(false);
+              setBatchInitialCases([]);
+            }}
+            initialCases={batchInitialCases}
+            onToast={showToast}
+          />
+        )}
+
+        {/* 8. AUTO-RECOVERY UNEXPECTED EXIT RESTORATION MODAL */}
+        {showRecoveryModal && (
+          <AutoRecoveryModal
+            isOpen={showRecoveryModal}
+            draft={recoveryDraft}
+            onRestore={handleRestoreRecoveryDraft}
+            onDiscard={handleDiscardRecoveryDraft}
+          />
+        )}
+
+        {/* In-app confirmation dialog */}
+        {confirmState && (
+          <ConfirmDialog
+            {...confirmState}
+            onResult={(ok) => {
+              confirmState.resolve(ok);
+              setConfirmState(null);
+            }}
+          />
+        )}
+
+        {/* 9. EXPORT PDF HIGH-PERFORMANCE PROGRESS & LOADING MODAL */}
+        {exportModalState.isOpen && (
+          <ExportProgressModal
+            isOpen={exportModalState.isOpen}
+            isGenerating={exportModalState.isGenerating}
+            isSuccess={exportModalState.isSuccess}
+            caseName={exportModalState.caseName}
+            outputPath={exportModalState.outputPath}
+            errorMessage={exportModalState.errorMessage}
+            elapsedMs={exportModalState.elapsedMs}
+            fileSizeBytes={exportModalState.fileSizeBytes}
+            onClose={() => setExportModalState((prev) => ({ ...prev, isOpen: false }))}
           />
         )}
       </React.Suspense>

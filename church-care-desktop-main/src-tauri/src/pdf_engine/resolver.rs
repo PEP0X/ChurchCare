@@ -256,6 +256,18 @@ pub fn resolve_field_value(data: &Value, binding: &str, field_id: &str) -> Strin
             }
         }
 
+        let total = proj_sum + p_val;
+        if total > 0.0 {
+            return format!("{:.0}", total);
+        }
+    }
+
+    if binding == "page4.income.relatives_aid" {
+        let r_val = parse_numeric(
+            data.get("الدخل الشهري - مساعدات احد الافراد")
+                .or_else(|| data.get("الدخل الشهري - مساعدات أحد الأفراد")),
+        );
+
         let mut family_income = 0.0;
         if let Some(members) = get_nested_value(data, "page3.family_members").and_then(|v| v.as_array()) {
             for m in members {
@@ -273,19 +285,9 @@ pub fn resolve_field_value(data: &Value, binding: &str, field_id: &str) -> Strin
             }
         }
 
-        let total = proj_sum + p_val + family_income;
+        let total = r_val + family_income;
         if total > 0.0 {
             return format!("{:.0}", total);
-        }
-    }
-
-    if binding == "page4.income.relatives_aid" {
-        let r_val = parse_numeric(
-            data.get("الدخل الشهري - مساعدات احد الافراد")
-                .or_else(|| data.get("الدخل الشهري - مساعدات أحد الأفراد")),
-        );
-        if r_val > 0.0 {
-            return format!("{:.0}", r_val);
         }
     }
 
