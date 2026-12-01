@@ -1,5 +1,14 @@
 mod security;
+pub mod db;
 pub mod pdf_engine;
+
+fn ensure_licensed() -> Result<(), String> {
+    let lic_status = security::licensing::check_local_license();
+    if !lic_status.is_licensed {
+        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
+    }
+    Ok(())
+}
 
 #[tauri::command]
 fn get_device_hwid() -> String {
@@ -29,10 +38,7 @@ async fn activate_license_online(serial: String) -> Result<security::licensing::
 
 #[tauri::command]
 fn save_layout_file(json_content: String) -> Result<String, String> {
-    let lic_status = security::licensing::check_local_license();
-    if !lic_status.is_licensed {
-        return Err("تنبيه أمني: البرنامج غير مرخص. يرجى تفعيل البرنامج أولاً.".to_string());
-    }
+    ensure_licensed()?;
 
     use std::fs;
     use std::path::Path;
@@ -57,37 +63,25 @@ fn save_layout_file(json_content: String) -> Result<String, String> {
 
 #[tauri::command]
 fn save_text_file(path: String, content: String) -> Result<String, String> {
-    let lic_status = security::licensing::check_local_license();
-    if !lic_status.is_licensed {
-        return Err("تنبيه أمني: البرنامج غير مرخص. يرجى تفعيل البرنامج أولاً.".to_string());
-    }
+    ensure_licensed()?;
 
-    use std::fs;
-    fs::write(&path, content).map_err(|e| format!("فشل حفظ الملف: {}", e))?;
+    std::fs::write(&path, content).map_err(|e| format!("فشل حفظ الملف: {}", e))?;
     Ok(path)
 }
 
 #[tauri::command]
 fn read_text_file(path: String) -> Result<String, String> {
-    let lic_status = security::licensing::check_local_license();
-    if !lic_status.is_licensed {
-        return Err("تنبيه أمني: البرنامج غير مرخص. يرجى تفعيل البرنامج أولاً.".to_string());
-    }
+    ensure_licensed()?;
 
-    use std::fs;
-    fs::read_to_string(&path).map_err(|e| format!("فشل قراءة الملف: {}", e))
+    std::fs::read_to_string(&path).map_err(|e| format!("فشل قراءة الملف: {}", e))
 }
 
 #[tauri::command]
 fn read_image_data_url(path: String) -> Result<String, String> {
-    let lic_status = security::licensing::check_local_license();
-    if !lic_status.is_licensed {
-        return Err("تنبيه أمني: البرنامج غير مرخص. يرجى تفعيل البرنامج أولاً.".to_string());
-    }
+    ensure_licensed()?;
 
-    use std::fs;
     use base64::Engine;
-    let bytes = fs::read(&path).map_err(|e| format!("فشل قراءة ملف الصورة: {}", e))?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("فشل قراءة ملف الصورة: {}", e))?;
     let ext = std::path::Path::new(&path)
         .extension()
         .and_then(|s| s.to_str())
@@ -104,262 +98,129 @@ fn read_image_data_url(path: String) -> Result<String, String> {
     Ok(format!("data:{};base64,{}", mime, b64))
 }
 
-fn execute_python_engine_rpc(payload: &str) -> Result<String, String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    use std::path::PathBuf;
+// =========================================================================
+// ⚡ 100% PURE RUST PDF ENGINE (Zero Python Sidecar, Multi-core Rayon)
+// =========================================================================
 
-    // Candidate paths for the engine binary or script
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    let candidates = [
-        // Adjacent to executable (packaged app)
-        exe_dir.join("engine.exe"),
-        exe_dir.join("engine"),
-        exe_dir.join("engine-x86_64-pc-windows-msvc.exe"),
-        exe_dir.join("engine-aarch64-apple-darwin"),
-        exe_dir.join("../Resources/binaries/engine-aarch64-apple-darwin"),
-        // Relative to project root / dev mode
-        PathBuf::from("src-tauri/binaries/engine-x86_64-pc-windows-msvc.exe"),
-        PathBuf::from("src-tauri/binaries/engine-aarch64-apple-darwin"),
-        PathBuf::from("binaries/engine-x86_64-pc-windows-msvc.exe"),
-        PathBuf::from("binaries/engine-aarch64-apple-darwin"),
-        PathBuf::from("../src-tauri/binaries/engine-x86_64-pc-windows-msvc.exe"),
-        PathBuf::from("../src-tauri/binaries/engine-aarch64-apple-darwin"),
-    ];
-
-    let mut binary_path: Option<PathBuf> = None;
-    for c in &candidates {
-        if c.exists() {
-            binary_path = Some(c.clone());
-            break;
-        }
-    }
-
-    // Resolve template PDF path candidates
-    let template_filename = "بحث أخوة الرب 2026 V3.pdf";
-    let template_candidates = [
-        PathBuf::from(template_filename),
-        PathBuf::from(format!("../{}", template_filename)),
-        exe_dir.join(template_filename),
-        exe_dir.join("resources").join(template_filename),
-        exe_dir.join("../resources").join(template_filename),
-        exe_dir.join("../Resources").join(template_filename),
-    ];
-    let found_template = template_candidates.iter().find(|p| p.exists()).cloned();
-
-    #[cfg(windows)]
-    use std::os::windows::process::CommandExt;
-    #[cfg(windows)]
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-    // Helper closure to inject standard environment variables and silent flags into Command
-    let configure_cmd = |mut cmd: Command| -> Command {
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        cmd.env("PYTHONIOENCODING", "utf-8")
-           .env("PYTHONUTF8", "1");
-        if let Some(ref t_path) = found_template {
-            if let Ok(abs_path) = std::fs::canonicalize(t_path) {
-                cmd.env("TEMPLATE_PDF_PATH", abs_path);
-            } else {
-                cmd.env("TEMPLATE_PDF_PATH", t_path);
-            }
-        }
-        cmd
-    };
-
-    // Candidate paths for the engine Python script
-    let python_candidates = [
-        PathBuf::from("engine/engine.py"),
-        PathBuf::from("../engine/engine.py"),
-    ];
-    let py_script = python_candidates.iter().find(|p| p.exists()).cloned();
-
-    // Detect python executable (python / py / python3)
-    let python_cmds = if cfg!(target_os = "windows") {
-        vec!["python", "py", "python3"]
-    } else {
-        vec!["python3", "python"]
-    };
-    let python_cmd = python_cmds.into_iter().find(|cmd| {
-        let mut c = Command::new(cmd);
-        #[cfg(windows)]
-        c.creation_flags(CREATE_NO_WINDOW);
-        c.arg("--version").output().is_ok()
-    }).unwrap_or(if cfg!(target_os = "windows") { "python" } else { "python3" });
-
-    // Check for uv to enable lightning-fast live execution of engine.py in dev mode
-    let uv_candidates = [
-        "uv",
-        "/opt/homebrew/bin/uv",
-        "/usr/local/bin/uv",
-    ];
-    let uv_path = uv_candidates.iter().find(|p| {
-        let mut c = Command::new(p);
-        #[cfg(windows)]
-        c.creation_flags(CREATE_NO_WINDOW);
-        c.arg("--version").output().is_ok()
-    }).cloned();
-
-    let mut child = if let (Some(uv), Some(script)) = (uv_path, &py_script) {
-        let mut cmd = Command::new(uv);
-        cmd.args(["run", "--with", "pymupdf,arabic-reshaper,python-bidi,pillow", python_cmd, script.to_str().unwrap(), "--stdio"]);
-        configure_cmd(cmd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .or_else(|_| {
-                if let Some(bin) = &binary_path {
-                    let cmd_bin = Command::new(bin);
-                    configure_cmd(cmd_bin)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()
-                } else {
-                    let mut cmd_py = Command::new(python_cmd);
-                    cmd_py.args([script.to_str().unwrap(), "--stdio"]);
-                    configure_cmd(cmd_py)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .spawn()
-                }
-            })
-            .map_err(|e| format!("فشل تشغيل محرك PDF: {}", e))?
-    } else if let Some(bin) = binary_path {
-        let cmd_bin = Command::new(bin);
-        configure_cmd(cmd_bin)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("فشل تشغيل محرك PDF المدمج: {}", e))?
-    } else if let Some(script) = py_script {
-        let mut cmd_py = Command::new(python_cmd);
-        cmd_py.args([script.to_str().unwrap(), "--stdio"]);
-        configure_cmd(cmd_py)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("فشل تشغيل سكريبت Python: {}", e))?
-    } else {
-        return Err("لم يتم العثور على محرك PDF أو السكريبت الخاص به".to_string());
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
-        stdin.write_all(b"\n").map_err(|e| e.to_string())?;
-        let _ = stdin.flush();
-        drop(stdin);
-    }
-
-    let output = child.wait_with_output().map_err(|e| format!("خطأ في انتظار محرك PDF: {}", e))?;
-
-    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
-
-    if !output.status.success() && stdout_str.trim().is_empty() {
-        return Err(format!("خطأ في محرك PDF: {}", stderr_str));
-    }
-
-    // Look for JSON-RPC response in stdout lines
-    for line in stdout_str.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('{') && trimmed.ends_with('}') {
-            return Ok(trimmed.to_string());
-        }
-    }
-
-    if !stdout_str.trim().is_empty() {
-        Ok(stdout_str)
-    } else {
-        Err(format!("لم يتم استلام رد من محرك PDF. سجل الأخطاء: {}", stderr_str))
-    }
+#[tauri::command]
+async fn generate_pdf_native(payload: String) -> Result<String, String> {
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(move || pdf_engine::generate_pdf_native(&payload))
+        .await
+        .map_err(|e| format!("خطأ في خيط محرك الطباعة: {}", e))?
 }
 
 #[tauri::command]
-fn generate_pdf_native(payload: String) -> Result<String, String> {
-    let lic_status = security::licensing::check_local_license();
-    if !lic_status.is_licensed {
-        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
-    }
-    execute_python_engine_rpc(&payload)
+async fn generate_pdf_engine(payload: String) -> Result<String, String> {
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(move || pdf_engine::generate_pdf_native(&payload))
+        .await
+        .map_err(|e| format!("خطأ في خيط محرك الطباعة: {}", e))?
 }
 
 #[tauri::command]
-fn merge_pdfs_native(input_paths: Vec<String>, output_path: String) -> Result<String, String> {
-    let lic_status = security::licensing::check_local_license();
-    if !lic_status.is_licensed {
-        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
-    }
-    let rpc_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "merge_pdfs",
-        "params": {
-            "input_paths": input_paths,
-            "output_path": output_path
-        }
-    });
-    execute_python_engine_rpc(&rpc_req.to_string())
+async fn merge_pdfs_native(input_paths: Vec<String>, output_path: String) -> Result<String, String> {
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        pdf_engine::merge_pdfs_native(&input_paths, &output_path)
+    })
+    .await
+    .map_err(|e| format!("خطأ في خيط دمج ملفات PDF: {}", e))?
 }
 
 #[tauri::command]
 fn scan_care_files_in_dir(dir_path: String) -> Result<Vec<String>, String> {
-    let lic_status = security::licensing::check_local_license();
-    if !lic_status.is_licensed {
-        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
-    }
+    ensure_licensed()?;
     pdf_engine::scan_care_files_in_dir(&dir_path)
 }
 
 #[tauri::command]
-fn batch_export_native(
+async fn batch_export_native(
     cases_payloads: Vec<String>,
     merged_file_path: Option<String>,
 ) -> Result<String, String> {
-    let lic_status = security::licensing::check_local_license();
-    if !lic_status.is_licensed {
-        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
-    }
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        pdf_engine::batch_export_native(&cases_payloads, merged_file_path)
+    })
+    .await
+    .map_err(|e| format!("خطأ في خيط التصدير المجمّع: {}", e))?
+}
 
-    let mut items = Vec::new();
-    for p in &cases_payloads {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(p) {
-            items.push(val);
-        }
-    }
+// =========================================================================
+// 🔐 ENCRYPTED LOCAL SQLITE VAULT (AES-256-GCM + Arabic FTS5 + NID Index)
+// =========================================================================
 
-    let rpc_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "batch_export",
-        "params": {
-            "items": items,
-            "merged_file_path": merged_file_path
-        }
-    });
-
-    execute_python_engine_rpc(&rpc_req.to_string())
+#[tauri::command]
+async fn db_upsert_case(record: db::CaseRecord) -> Result<db::CaseRecord, String> {
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(move || db::upsert_case(&record))
+        .await
+        .map_err(|e| format!("خطأ في حفظ الحالة: {}", e))?
 }
 
 #[tauri::command]
-fn generate_pdf_engine(payload: String) -> Result<String, String> {
-    // 🛡️ SECURITY GUARD: Block PDF generation if license is invalid
-    let lic_status = security::licensing::check_local_license();
-    if !lic_status.is_licensed {
-        return Err("تنبيه أمني: البرنامج غير مرخص أو تم التلاعب ببيانات الترخيص. يرجى تفعيل البرنامج أولاً.".to_string());
-    }
+async fn db_list_cases(
+    query: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<db::CaseRecord>, String> {
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(move || db::list_or_search_cases(query.as_deref(), limit))
+        .await
+        .map_err(|e| format!("خطأ في استرجاع الحالات: {}", e))?
+}
 
-    execute_python_engine_rpc(&payload)
+#[tauri::command]
+async fn db_toggle_pin(id: String) -> Result<bool, String> {
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(move || db::toggle_pin(&id))
+        .await
+        .map_err(|e| format!("خطأ في تحديث التثبيت: {}", e))?
+}
+
+#[tauri::command]
+async fn db_delete_case(id: String) -> Result<bool, String> {
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(move || db::delete_case(&id))
+        .await
+        .map_err(|e| format!("خطأ في حذف الحالة: {}", e))?
+}
+
+#[tauri::command]
+async fn db_check_duplicate_national_id(
+    national_id: String,
+    exclude_case_id: Option<String>,
+) -> Result<Vec<db::DuplicateNationalIdMatch>, String> {
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        db::check_duplicate_national_id(&national_id, exclude_case_id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("خطأ في فحص تكرار الرقم القومي: {}", e))?
+}
+
+#[tauri::command]
+async fn db_get_vault_stats() -> Result<db::VaultStats, String> {
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(db::get_vault_stats)
+        .await
+        .map_err(|e| format!("خطأ في قراءة إحصائيات الخزينة: {}", e))?
+}
+
+#[tauri::command]
+async fn db_export_encrypted_backup(dest_path: String) -> Result<usize, String> {
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(move || db::export_encrypted_backup(&dest_path))
+        .await
+        .map_err(|e| format!("خطأ في تصدير النسخة الاحتياطية: {}", e))?
+}
+
+#[tauri::command]
+async fn db_import_encrypted_backup(src_path: String) -> Result<usize, String> {
+    ensure_licensed()?;
+    tauri::async_runtime::spawn_blocking(move || db::import_encrypted_backup(&src_path))
+        .await
+        .map_err(|e| format!("خطأ في استيراد النسخة الاحتياطية: {}", e))?
 }
 
 pub fn run() {
@@ -381,7 +242,15 @@ pub fn run() {
             get_device_hwid,
             check_license_status,
             check_license_heartbeat,
-            activate_license_online
+            activate_license_online,
+            db_upsert_case,
+            db_list_cases,
+            db_toggle_pin,
+            db_delete_case,
+            db_check_duplicate_national_id,
+            db_get_vault_stats,
+            db_export_encrypted_backup,
+            db_import_encrypted_backup
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

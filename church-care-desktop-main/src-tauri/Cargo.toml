@@ -1,6 +1,6 @@
 [package]
 name = "church-care-app"
-version = "1.4.1"
+version = "1.5.0"
 description = "Desktop App for Egyptian Church Social Care"
 authors = ["Antigravity"]
 edition = "2021"
@@ -31,6 +31,8 @@ rustybuzz = "0.18"
 ttf-parser = "0.25"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rayon = "1.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rand = "0.8"
 
 [profile.release]
 opt-level = 3

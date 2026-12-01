@@ -20,6 +20,35 @@ export interface RecentCaseRecord {
   data: CaseStudyData;
 }
 
+export interface DuplicateNationalIdMatch {
+  caseId: string;
+  headName: string;
+  churchStudyId: string;
+  personName: string;
+  role: string;
+  nationalId: string;
+  lastModified: number;
+}
+
+export interface VaultStats {
+  totalCases: number;
+  pinnedCases: number;
+  indexedNationalIds: number;
+  dbSizeBytes: number;
+  dbPath: string;
+  encrypted: boolean;
+}
+
+const VAULT_MIGRATED_KEY = "churchcare_sqlite_vault_migrated_v1";
+let migrationAttempted = false;
+
+export function isTauriVaultAvailable(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
+
 /** Converts Eastern Arabic digits (٠-٩) to 0-9 so "٢٨٥" finds "285" and vice versa. */
 export function toLatinDigits(str: string): string {
   return String(str ?? "").replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
@@ -54,16 +83,7 @@ export function generateCaseRecordId(data: CaseStudyData, filePath?: string | nu
   return `${cleanHead}_${nid || code || "case"}`.toLowerCase();
 }
 
-/**
- * Saves or updates a case study in the Recent Cases Library
- */
-export async function saveCaseToLibrary(
-  data: CaseStudyData,
-  filePath?: string | null
-): Promise<RecentCaseRecord | null> {
-  const db = await getChurchCareDB();
-  if (!db) return null;
-
+function buildCaseRecord(data: CaseStudyData, filePath?: string | null, isPinned = false): RecentCaseRecord {
   const headName = getHeadOfHouseholdName(data) || "بدون اسم";
   const husband = data?.page2?.husband;
   const wife = data?.page2?.wife;
@@ -88,39 +108,105 @@ export async function saveCaseToLibrary(
   const totalExpenses = String(data?.page4?.expenses?.total_expenses ?? "");
   const id = generateCaseRecordId(data, filePath);
 
+  return {
+    id,
+    filePath: filePath || null,
+    headName,
+    spouseName,
+    nationalId,
+    churchStudyId,
+    cathedralCareId,
+    churchName,
+    area,
+    memberCount: Math.max(memberCount, 1),
+    totalIncome,
+    totalExpenses,
+    isPinned,
+    lastModified: Date.now(),
+    data
+  };
+}
+
+/**
+ * One-time silent migration from legacy browser IndexedDB into the encrypted Rust SQLite Vault
+ */
+async function migrateLegacyIndexedDbToVault(): Promise<void> {
+  if (migrationAttempted || !isTauriVaultAvailable()) return;
+  migrationAttempted = true;
+  try {
+    if (localStorage.getItem(VAULT_MIGRATED_KEY) === "1") return;
+    const db = await getChurchCareDB();
+    if (!db) return;
+
+    const legacyList: RecentCaseRecord[] = await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(LIBRARY_STORE, "readonly");
+        const store = tx.objectStore(LIBRARY_STORE);
+        const req = store.getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => resolve([]);
+      } catch {
+        resolve([]);
+      }
+    });
+
+    if (legacyList.length > 0) {
+      const { invoke } = await import("@tauri-apps/api/core");
+      for (const rec of legacyList) {
+        try {
+          await invoke("db_upsert_case", { record: rec });
+        } catch {
+          // Continue migrating remaining records
+        }
+      }
+    }
+    localStorage.setItem(VAULT_MIGRATED_KEY, "1");
+  } catch {
+    // Non-fatal
+  }
+}
+
+/**
+ * Saves or updates a case study in the Encrypted Rust SQLite Vault (with IndexedDB fallback in browser)
+ */
+export async function saveCaseToLibrary(
+  data: CaseStudyData,
+  filePath?: string | null
+): Promise<RecentCaseRecord | null> {
+  const record = buildCaseRecord(data, filePath, false);
+
+  if (isTauriVaultAvailable()) {
+    try {
+      await migrateLegacyIndexedDbToVault();
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<RecentCaseRecord>("db_upsert_case", { record });
+    } catch (err) {
+      console.warn("SQLite vault upsert failed, falling back to IndexedDB:", err);
+    }
+  }
+
+  const db = await getChurchCareDB();
+  if (!db) return null;
+
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(LIBRARY_STORE, "readwrite");
       const store = tx.objectStore(LIBRARY_STORE);
 
-      const getReq = store.get(id);
+      const getReq = store.get(record.id);
       getReq.onsuccess = () => {
         const existing = getReq.result as RecentCaseRecord | undefined;
-        const isPinned = existing?.isPinned || false;
-
-        const record: RecentCaseRecord = {
-          id,
+        const merged: RecentCaseRecord = {
+          ...record,
           filePath: filePath || existing?.filePath || null,
-          headName,
-          spouseName,
-          nationalId,
-          churchStudyId,
-          cathedralCareId,
-          churchName,
-          area,
-          memberCount: Math.max(memberCount, 1),
-          totalIncome,
-          totalExpenses,
-          isPinned,
-          lastModified: Date.now(),
-          data
+          isPinned: existing?.isPinned || false
         };
 
-        store.put(record);
+        store.put(merged);
 
         tx.oncomplete = () => {
           pruneOldCases(db, 100);
-          resolve(record);
+          resolve(merged);
         };
         tx.onerror = () => resolve(null);
       };
@@ -132,9 +218,23 @@ export async function saveCaseToLibrary(
 }
 
 /**
- * Retrieves all stored cases from the library, ordered by Pinned first, then lastModified DESC
+ * Retrieves stored cases from the Encrypted SQLite Vault (with optional FTS5 Arabic query),
+ * ordered by Pinned first, then lastModified DESC.
  */
-export async function getRecentCases(): Promise<RecentCaseRecord[]> {
+export async function getRecentCases(query?: string): Promise<RecentCaseRecord[]> {
+  if (isTauriVaultAvailable()) {
+    try {
+      await migrateLegacyIndexedDbToVault();
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<RecentCaseRecord[]>("db_list_cases", {
+        query: query?.trim() ? query.trim() : null,
+        limit: 500
+      });
+    } catch (err) {
+      console.warn("SQLite vault list failed, falling back to IndexedDB:", err);
+    }
+  }
+
   const db = await getChurchCareDB();
   if (!db) return [];
 
@@ -151,7 +251,7 @@ export async function getRecentCases(): Promise<RecentCaseRecord[]> {
           if (!a.isPinned && b.isPinned) return 1;
           return b.lastModified - a.lastModified;
         });
-        resolve(list);
+        resolve(query?.trim() ? searchRecentCases(list, query) : list);
       };
       req.onerror = () => resolve([]);
     } catch {
@@ -161,9 +261,18 @@ export async function getRecentCases(): Promise<RecentCaseRecord[]> {
 }
 
 /**
- * Deletes a single case study from the recent library
+ * Deletes a single case study from the library / vault
  */
 export async function deleteCaseFromLibrary(id: string): Promise<boolean> {
+  if (isTauriVaultAvailable()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<boolean>("db_delete_case", { id });
+    } catch (err) {
+      console.warn("SQLite vault delete failed, falling back to IndexedDB:", err);
+    }
+  }
+
   const db = await getChurchCareDB();
   if (!db) return false;
 
@@ -184,6 +293,15 @@ export async function deleteCaseFromLibrary(id: string): Promise<boolean> {
  * Toggles the pinned status of a case study
  */
 export async function togglePinCase(id: string): Promise<boolean> {
+  if (isTauriVaultAvailable()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<boolean>("db_toggle_pin", { id });
+    } catch (err) {
+      console.warn("SQLite vault togglePin failed, falling back to IndexedDB:", err);
+    }
+  }
+
   const db = await getChurchCareDB();
   if (!db) return false;
 
@@ -212,7 +330,64 @@ export async function togglePinCase(id: string): Promise<boolean> {
 }
 
 /**
- * Fast real-time multi-field search across cases
+ * Checks if a National ID already exists in any other case inside the Encrypted SQLite Vault
+ */
+export async function checkDuplicateNationalId(
+  nationalId: string,
+  excludeCaseId?: string | null
+): Promise<DuplicateNationalIdMatch[]> {
+  const digits = toLatinDigits(nationalId).replace(/\D/g, "");
+  if (digits.length < 14 || !isTauriVaultAvailable()) {
+    return [];
+  }
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<DuplicateNationalIdMatch[]>("db_check_duplicate_national_id", {
+      nationalId: digits,
+      excludeCaseId: excludeCaseId || null
+    });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Retrieves Encrypted SQLite Vault statistics
+ */
+export async function getVaultStats(): Promise<VaultStats | null> {
+  if (!isTauriVaultAvailable()) return null;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<VaultStats>("db_get_vault_stats");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Exports all cases into an AES-256-GCM encrypted `.carevault` backup file
+ */
+export async function exportEncryptedVaultBackup(destPath: string): Promise<number> {
+  if (!isTauriVaultAvailable()) {
+    throw new Error("تصدير النسخة المشفرة متاح فقط في تطبيق سطح المكتب.");
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return await invoke<number>("db_export_encrypted_backup", { destPath });
+}
+
+/**
+ * Restores and merges cases from an AES-256-GCM encrypted `.carevault` backup file
+ */
+export async function importEncryptedVaultBackup(srcPath: string): Promise<number> {
+  if (!isTauriVaultAvailable()) {
+    throw new Error("استعادة النسخة المشفرة متاحة فقط في تطبيق سطح المكتب.");
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return await invoke<number>("db_import_encrypted_backup", { srcPath });
+}
+
+/**
+ * Fast real-time multi-field search across cases (in-memory fallback & tests)
  */
 export function searchRecentCases(cases: RecentCaseRecord[], query: string): RecentCaseRecord[] {
   const rawQ = query.trim();
@@ -224,14 +399,12 @@ export function searchRecentCases(cases: RecentCaseRecord[], query: string): Rec
   const hasDigits = (value?: string | null) => Boolean(value) && toLatinDigits(value as string).includes(digitQ);
 
   return cases.filter((c) => {
-    // 1. Direct National ID or Code match (Arabic or Latin digits)
     if (isDigitOnly) {
       if (hasDigits(c.nationalId)) return true;
       if (hasDigits(c.churchStudyId)) return true;
       if (hasDigits(c.cathedralCareId)) return true;
     }
 
-    // 2. Normalized Text search (Head name, spouse, church, area)
     const normalizedHead = normalizeArabicText(c.headName);
     if (normalizedHead.includes(normalizedQ)) return true;
 
@@ -254,7 +427,6 @@ export function searchRecentCases(cases: RecentCaseRecord[], query: string): Rec
       if (c.filePath.toLowerCase().includes(rawQ.toLowerCase())) return true;
     }
 
-    // 3. Search inside children / family members names
     if (Array.isArray(c.data?.page3?.family_members)) {
       for (const m of c.data.page3.family_members) {
         if (m?.name && normalizeArabicText(m.name).includes(normalizedQ)) {
@@ -271,7 +443,7 @@ export function searchRecentCases(cases: RecentCaseRecord[], query: string): Rec
 }
 
 /**
- * Automatically prunes excess cases older than maxLimit to preserve disk and memory performance
+ * Automatically prunes excess cases older than maxLimit (IndexedDB fallback only)
  */
 async function pruneOldCases(db: IDBDatabase, maxLimit: number = 100): Promise<void> {
   try {
@@ -283,7 +455,6 @@ async function pruneOldCases(db: IDBDatabase, maxLimit: number = 100): Promise<v
       const list: RecentCaseRecord[] = req.result || [];
       if (list.length <= maxLimit) return;
 
-      // Filter unpinned and sort by oldest first
       const unpinned = list.filter((c) => !c.isPinned).sort((a, b) => a.lastModified - b.lastModified);
       const toRemove = list.length - maxLimit;
       for (let i = 0; i < toRemove && i < unpinned.length; i++) {
@@ -296,7 +467,7 @@ async function pruneOldCases(db: IDBDatabase, maxLimit: number = 100): Promise<v
 }
 
 /**
- * Clears entire library
+ * Clears entire library (IndexedDB fallback)
  */
 export async function clearCaseLibrary(): Promise<void> {
   const db = await getChurchCareDB();

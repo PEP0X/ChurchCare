@@ -1,6 +1,11 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { CaseStudyData, HusbandStatus } from "../../types/schema";
 import { parseEgyptianNationalId } from "../../hooks/useNationalId";
+import {
+  checkDuplicateNationalId,
+  generateCaseRecordId,
+  type DuplicateNationalIdMatch
+} from "../../services/caseLibraryService";
 import {
   User,
   Phone,
@@ -235,6 +240,38 @@ export const Page2Form: React.FC<Page2FormProps> = ({ data, onChange }) => {
 
   const husbandNidInfo = parseEgyptianNationalId(p2.husband.national_id);
   const wifeNidInfo = parseEgyptianNationalId(p2.wife.national_id);
+  const [husbandDuplicates, setHusbandDuplicates] = useState<DuplicateNationalIdMatch[]>([]);
+  const [wifeDuplicates, setWifeDuplicates] = useState<DuplicateNationalIdMatch[]>([]);
+
+  const currentRecordId = generateCaseRecordId(data);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (husbandNidInfo.cleanId.length === 14) {
+      checkDuplicateNationalId(husbandNidInfo.cleanId, currentRecordId).then((matches) => {
+        if (!cancelled) setHusbandDuplicates(matches);
+      });
+    } else {
+      setHusbandDuplicates([]);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [husbandNidInfo.cleanId, currentRecordId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (wifeNidInfo.cleanId.length === 14) {
+      checkDuplicateNationalId(wifeNidInfo.cleanId, currentRecordId).then((matches) => {
+        if (!cancelled) setWifeDuplicates(matches);
+      });
+    } else {
+      setWifeDuplicates([]);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [wifeNidInfo.cleanId, currentRecordId]);
 
   return (
     <div dir="rtl" className="space-y-6 font-['IBM_Plex_Sans_Arabic']">
@@ -431,6 +468,19 @@ export const Page2Form: React.FC<Page2FormProps> = ({ data, onChange }) => {
               onChange={(e) => updateHusband("national_id", e.target.value)}
               className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white font-mono focus:outline-none focus:border-amber-500 mt-1"
             />
+            {husbandDuplicates.length > 0 && (
+              <div className="mt-1.5 p-2 rounded-lg bg-rose-500/15 border border-rose-500/40 text-[11px] text-rose-200 flex items-start gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold text-rose-300">تنبيه تكرار في قاعدة البيانات: </span>
+                  {husbandDuplicates.map((m) => (
+                    <span key={`${m.caseId}-${m.role}`} className="block">
+                      مسجل في حالة «{m.headName}» ({m.role}{m.churchStudyId ? ` • بحث #${m.churchStudyId}` : ""})
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-2">
@@ -565,6 +615,19 @@ export const Page2Form: React.FC<Page2FormProps> = ({ data, onChange }) => {
               onChange={(e) => updateWife("national_id", e.target.value)}
               className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white font-mono focus:outline-none focus:border-amber-500 mt-1"
             />
+            {wifeDuplicates.length > 0 && (
+              <div className="mt-1.5 p-2 rounded-lg bg-rose-500/15 border border-rose-500/40 text-[11px] text-rose-200 flex items-start gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold text-rose-300">تنبيه تكرار في قاعدة البيانات: </span>
+                  {wifeDuplicates.map((m) => (
+                    <span key={`${m.caseId}-${m.role}`} className="block">
+                      مسجل في حالة «{m.headName}» ({m.role}{m.churchStudyId ? ` • بحث #${m.churchStudyId}` : ""})
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-2">

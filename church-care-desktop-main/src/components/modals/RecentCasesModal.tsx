@@ -12,14 +12,22 @@ import {
   Building,
   CheckCircle2,
   Printer,
-  ChevronLeft
+  ChevronLeft,
+  ShieldCheck,
+  Download,
+  Upload
 } from "lucide-react";
 import {
   RecentCaseRecord,
+  VaultStats,
   getRecentCases,
   deleteCaseFromLibrary,
   togglePinCase,
-  searchRecentCases
+  searchRecentCases,
+  getVaultStats,
+  isTauriVaultAvailable,
+  exportEncryptedVaultBackup,
+  importEncryptedVaultBackup
 } from "../../services/caseLibraryService";
 import { ConfirmDialog } from "../ConfirmDialog";
 
@@ -42,21 +50,71 @@ export const RecentCasesModal: React.FC<RecentCasesModalProps> = ({
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [isLoading, setIsLoading] = useState(true);
+  const [vaultStats, setVaultStats] = useState<VaultStats | null>(null);
+  const [vaultNotice, setVaultNotice] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  // Load cases from IndexedDB on modal open
+  // Load cases from Encrypted SQLite Vault (or IndexedDB fallback) on modal open
   useEffect(() => {
     if (isOpen) {
       loadCases();
       setSelectedIds(new Set());
       setSearchQuery("");
+      setVaultNotice(null);
     }
   }, [isOpen]);
 
   const loadCases = async () => {
     setIsLoading(true);
-    const list = await getRecentCases();
+    const [list, stats] = await Promise.all([getRecentCases(), getVaultStats()]);
     setCases(list);
+    setVaultStats(stats);
     setIsLoading(false);
+  };
+
+  const handleExportEncryptedVault = async () => {
+    try {
+      setVaultNotice(null);
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const destPath = await save({
+        defaultPath: `churchcare_backup_${dateStr}.carevault`,
+        filters: [{ name: "ChurchCare Encrypted Vault", extensions: ["carevault"] }]
+      });
+      if (!destPath || typeof destPath !== "string") return;
+      const count = await exportEncryptedVaultBackup(destPath);
+      setVaultNotice({
+        type: "success",
+        text: `تم تصدير نسخة احتياطية مشفّرة (AES-256) تحتوي على ${count} حالة بنجاح.`
+      });
+    } catch (err: any) {
+      setVaultNotice({
+        type: "error",
+        text: err?.message || String(err) || "فشل تصدير النسخة الاحتياطية المشفّرة"
+      });
+    }
+  };
+
+  const handleImportEncryptedVault = async () => {
+    try {
+      setVaultNotice(null);
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const srcPath = await open({
+        multiple: false,
+        filters: [{ name: "ChurchCare Encrypted Vault", extensions: ["carevault"] }]
+      });
+      if (!srcPath || typeof srcPath !== "string") return;
+      const count = await importEncryptedVaultBackup(srcPath);
+      await loadCases();
+      setVaultNotice({
+        type: "success",
+        text: `تمت استعادة ودمج ${count} حالة من النسخة الاحتياطية المشفّرة بنجاح.`
+      });
+    } catch (err: any) {
+      setVaultNotice({
+        type: "error",
+        text: err?.message || String(err) || "فشل استيراد النسخة الاحتياطية المشفّرة"
+      });
+    }
   };
 
   const filteredCases = useMemo(() => {
@@ -164,6 +222,15 @@ export const RecentCasesModal: React.FC<RecentCasesModalProps> = ({
                     {pinnedCount} مثبتة 📌
                   </span>
                 )}
+                {vaultStats?.encrypted && (
+                  <span
+                    className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 flex items-center gap-1"
+                    title={`قاعدة بيانات SQLite مشفّرة (AES-256-GCM) • ${vaultStats.indexedNationalIds} رقم قومي مفهرس`}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>SQLite مشفّر ({vaultStats.indexedNationalIds} رقم قومي)</span>
+                  </span>
+                )}
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
                 افتح وعدّل أي حالة سابقة مباشرة بالاسم أو الرقم القومي دون الحاجة للبحث في مجلدات الجهاز
@@ -226,7 +293,49 @@ export const RecentCasesModal: React.FC<RecentCasesModalProps> = ({
               {selectedIds.size === filteredCases.length ? "إلغاء تحديد الكل" : "تحديد الكل"}
             </button>
           )}
+
+          {isTauriVaultAvailable() && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleExportEncryptedVault}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-emerald-300 font-medium transition-colors"
+                title="تصدير نسخة احتياطية مشفّرة (.carevault) لجميع الحالات"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>نسخة مشفّرة</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleImportEncryptedVault}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-sky-300 font-medium transition-colors"
+                title="استعادة ودمج الحالات من ملف نسخة احتياطية مشفّرة (.carevault)"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>استعادة</span>
+              </button>
+            </div>
+          )}
         </div>
+
+        {vaultNotice && (
+          <div
+            className={`mx-6 mt-3 px-3.5 py-2 rounded-xl text-xs font-medium border flex items-center justify-between ${
+              vaultNotice.type === "success"
+                ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-200"
+                : "bg-rose-500/15 border-rose-500/35 text-rose-200"
+            }`}
+          >
+            <span>{vaultNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setVaultNotice(null)}
+              className="text-slate-300 hover:text-white mr-2"
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
         {/* Content / Cases List */}
         <div className="flex-1 overflow-y-auto p-6 space-y-2.5 max-h-[58vh] scrollbar-thin scrollbar-thumb-slate-700">

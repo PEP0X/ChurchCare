@@ -5,6 +5,7 @@ pub mod typography;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use lopdf::{dictionary, Document, Object, ObjectId};
@@ -18,11 +19,14 @@ use self::stamper::{
     pct_to_pdf_rect, StampingContext,
 };
 
-// Embed fonts directly into binary for 0ms font loading & 100% offline portability
+// Embed fonts & default layout directly into binary for 0ms loading & 100% offline portability
 const REGULAR_FONT_BYTES: &[u8] = include_bytes!("../../../fonts/IBMPlexSansArabic-Regular.ttf");
 const BOLD_FONT_BYTES: &[u8] = include_bytes!("../../../fonts/IBMPlexSansArabic-Bold.ttf");
+const DEFAULT_LAYOUT_JSON: &str = include_str!("../config/document_layout.json");
 
 static TEMPLATE_BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+static DEFAULT_LAYOUT: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Locates the base template PDF across known deployment and dev locations
 pub fn find_template_pdf() -> Result<PathBuf, String> {
@@ -230,12 +234,36 @@ pub fn generate_pdf_native(payload_json: &str) -> Result<String, String> {
 
     // Robust extraction: support both direct payload and JSON-RPC nested params
     let params = root_val.get("params").unwrap_or(&root_val);
-    let data = params.get("data").unwrap_or(params);
-    let layout = params.get("layout");
+    let mut data_owned = params.get("data").unwrap_or(params).clone();
+    // Merge top-level ID image fields from params if present (matches legacy RPC format)
+    if let Some(obj) = data_owned.as_object_mut() {
+        for key in [
+            "husband_id_image",
+            "husband_id_back_image",
+            "wife_id_image",
+            "wife_id_back_image",
+        ] {
+            if !obj.contains_key(key) {
+                if let Some(v) = params.get(key) {
+                    if !v.is_null() {
+                        obj.insert(key.to_string(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+    let data = &data_owned;
+    let default_layout_val = DEFAULT_LAYOUT
+        .get_or_init(|| serde_json::from_str(DEFAULT_LAYOUT_JSON).unwrap_or(Value::Null));
+    let layout = params
+        .get("layout")
+        .filter(|l| !l.is_null())
+        .or(Some(default_layout_val));
     let output_path_opt = params
         .get("output_path")
         .or_else(|| root_val.get("output_path"))
-        .and_then(|v| v.as_str());
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
 
     // 1. Locate and load base template PDF directly from memory cache (0ms I/O)
     let template_bytes = get_template_bytes()?;
@@ -416,16 +444,226 @@ pub fn generate_pdf_native(payload_json: &str) -> Result<String, String> {
                         }
                     }
                 }
+            } else if ep_type == "id_cards" || ep_type == "birth_certs" {
+                let is_landscape = ep_type == "birth_certs";
+                let page_w: f32 = if is_landscape { 841.89 } else { 595.28 };
+                let page_h: f32 = if is_landscape { 595.28 } else { 841.89 };
+
+                let blank_page = dictionary! {
+                    "Type" => "Page",
+                    "MediaBox" => Object::Array(vec![
+                        Object::Real(0.0),
+                        Object::Real(0.0),
+                        Object::Real(page_w),
+                        Object::Real(page_h),
+                    ]),
+                    "Resources" => Object::Dictionary(lopdf::Dictionary::new()),
+                };
+                let new_page_id = doc.add_object(Object::Dictionary(blank_page));
+                let _ = append_page_to_catalog(&mut doc, new_page_id);
+                let _ = ensure_page_resources(
+                    &mut doc,
+                    new_page_id,
+                    regular_font_info.font_object_id,
+                    bold_font_info.font_object_id,
+                );
+
+                let church_name = data
+                    .pointer("/page1/church_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let study_id = data
+                    .pointer("/page1/church_study_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let family_head = data
+                    .pointer("/page6/family_head_name")
+                    .or_else(|| data.pointer("/page2/husband/name"))
+                    .or_else(|| data.pointer("/page2/wife/name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+
+                let mut stream_bytes = Vec::new();
+                // White background + divider line (PDF y-axis is bottom-up)
+                let divider_y = page_h - 54.0;
+                stream_bytes.extend(
+                    format!(
+                        "q 1 1 1 rg 0 0 {:.2} {:.2} re f 0.82 0.85 0.88 RG 0.8 w 36 {:.2} m {:.2} {:.2} l S Q\n",
+                        page_w, page_h, divider_y, page_w - 36.0, divider_y
+                    )
+                    .as_bytes(),
+                );
+
+                let church_title = if church_name.is_empty() {
+                    "خدمة أخوة الرب".to_string()
+                } else {
+                    format!("{} - خدمة أخوة الرب", church_name)
+                };
+                let page_title = if is_landscape {
+                    "خدمة أخوة الرب - شهادات الميلاد"
+                } else {
+                    "خدمة أخوة الرب - صور بطاقات الرقم القومي"
+                };
+
+                stream_bytes.extend(create_text_stream(
+                    &church_title,
+                    36.0,
+                    page_h - 32.0,
+                    page_w - 36.0,
+                    page_h - 14.0,
+                    true,
+                    9.5,
+                    2,
+                    &stamping_ctx,
+                ));
+                stream_bytes.extend(create_text_stream(
+                    page_title,
+                    220.0,
+                    page_h - 50.0,
+                    page_w - 36.0,
+                    page_h - 30.0,
+                    true,
+                    12.5,
+                    2,
+                    &stamping_ctx,
+                ));
+
+                let mut header_meta = String::new();
+                if !study_id.is_empty() {
+                    header_meta.push_str(&format!("رقم البحث: #{}", study_id));
+                }
+                if !family_head.is_empty() {
+                    if !header_meta.is_empty() {
+                        header_meta.push_str("  |  ");
+                    }
+                    header_meta.push_str(&format!("رب الأسرة: {}", family_head));
+                }
+                if !header_meta.is_empty() {
+                    stream_bytes.extend(create_text_stream(
+                        &header_meta,
+                        36.0,
+                        page_h - 50.0,
+                        320.0,
+                        page_h - 32.0,
+                        false,
+                        8.5,
+                        0,
+                        &stamping_ctx,
+                    ));
+                }
+
+                let images = ep.get("images").and_then(|v| v.as_array());
+                let labels = ep.get("labels").and_then(|v| v.as_array());
+
+                let (slots, cols, margin_x, margin_top, gap_x, gap_y, bottom_margin): (
+                    usize,
+                    usize,
+                    f32,
+                    f32,
+                    f32,
+                    f32,
+                    f32,
+                ) = if is_landscape {
+                    (2, 2, 36.0, 64.0, 24.0, 0.0, 28.0)
+                } else {
+                    (8, 2, 36.0, 64.0, 16.0, 12.0, 32.0)
+                };
+                let rows = slots / cols;
+                let box_w = (page_w - 2.0 * margin_x - (cols as f32 - 1.0) * gap_x) / cols as f32;
+                let box_h = (page_h - margin_top - bottom_margin - (rows as f32 - 1.0) * gap_y) / rows as f32;
+
+                for slot in 0..slots {
+                    let row = slot / cols;
+                    let col = slot % cols;
+                    // RTL column order: col 0 is Right, col 1 is Left
+                    let x0 = if col == 0 {
+                        page_w - margin_x - box_w
+                    } else {
+                        margin_x
+                    };
+                    let top_from_top = margin_top + (row as f32) * (box_h + gap_y);
+                    let y1 = page_h - top_from_top;
+                    let y0 = y1 - box_h;
+
+                    // Draw subtle frame
+                    stream_bytes.extend(
+                        format!(
+                            "q 0.98 0.98 0.99 rg 0.78 0.82 0.88 RG 1 w {:.2} {:.2} {:.2} {:.2} re B Q\n",
+                            x0, y0, box_w, box_h
+                        )
+                        .as_bytes(),
+                    );
+
+                    let default_label = if is_landscape {
+                        format!("شهادة ميلاد رقم {}", slot + 1)
+                    } else {
+                        format!(
+                            "بطاقة رقم {} {}",
+                            slot + 1,
+                            if slot % 2 == 0 { "(الوجه)" } else { "(الظهر)" }
+                        )
+                    };
+                    let lbl = labels
+                        .and_then(|arr| arr.get(slot))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&default_label);
+
+                    stream_bytes.extend(create_text_stream(
+                        lbl,
+                        x0 + 6.0,
+                        y1 - 17.0,
+                        x0 + box_w - 8.0,
+                        y1 - 3.0,
+                        true,
+                        8.5,
+                        2,
+                        &stamping_ctx,
+                    ));
+
+                    if let Some(img_str) = images
+                        .and_then(|arr| arr.get(slot))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        image_counter += 1;
+                        if let Ok((img_id, res_name)) =
+                            embed_image_xobject(&mut doc, img_str, image_counter)
+                        {
+                            let _ = inject_xobject_into_page(&mut doc, new_page_id, &res_name, img_id);
+                            let draw_bytes = create_image_draw_stream(
+                                &res_name,
+                                x0 + 4.0,
+                                y0 + 4.0,
+                                x0 + box_w - 4.0,
+                                y1 - 18.0,
+                            );
+                            stream_bytes.extend(draw_bytes);
+                        }
+                    }
+                }
+
+                if !stream_bytes.is_empty() {
+                    let _ = append_content_to_page(&mut doc, new_page_id, stream_bytes);
+                }
             }
         }
     }
 
-    // 7. Output result to destination path or buffer
+    // 7. Output result to destination path or unique temp path (thread-safe for Rayon parallel batch)
     let final_dest = if let Some(target) = output_path_opt {
         PathBuf::from(target)
     } else {
         let temp_dir = std::env::temp_dir();
-        temp_dir.join(format!("تقرير_خدمة_الرعاية_{}.pdf", chrono::Local::now().format("%Y%m%d_%H%M%S")))
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        temp_dir.join(format!(
+            "تقرير_خدمة_الرعاية_{}_{}.pdf",
+            chrono::Local::now().format("%Y%m%d_%H%M%S_%3f"),
+            seq
+        ))
     };
 
     if let Some(parent) = final_dest.parent() {
@@ -495,10 +733,15 @@ pub fn batch_export_native(
 
     let generated_paths = results?;
 
-    // If merging is requested, merge all generated PDFs in memory
+    // If merging is requested, merge all generated PDFs and clean up temp intermediates
     if let Some(ref merged_path) = merged_file_path {
-        let merge_res = merge_pdfs_native(&generated_paths, merged_path)?;
-        return Ok(merge_res);
+        let merge_res = merge_pdfs_native(&generated_paths, merged_path);
+        for p in &generated_paths {
+            if p != merged_path {
+                let _ = fs::remove_file(p);
+            }
+        }
+        return merge_res;
     }
 
     let elapsed = start_time.elapsed();
