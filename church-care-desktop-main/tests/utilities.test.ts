@@ -34,6 +34,14 @@ describe("Egyptian national ID", () => {
     expect(parseEgyptianNationalId("٢٨٥٠٤١٢١٤٠١٢٣٥").isValid).toBe(true);
   });
 
+  test("legacy governorate code 06 (6th of October) is accepted", () => {
+    const info = parseEgyptianNationalId("30901010602019");
+    expect(info.isValid).toBe(true);
+    expect(info.birthDate).toBe("2009-01-01");
+    expect(info.gender).toBe("ذكر");
+    expect(info.governorate).toBe("6 أكتوبر");
+  });
+
   test("incomplete, too long and wrong check digit are rejected with a message", () => {
     expect(parseEgyptianNationalId("2850412").errorMessage).toContain("غير مكتمل");
     expect(parseEgyptianNationalId("285041214012350").errorMessage).toContain("14");

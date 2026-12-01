@@ -7,6 +7,7 @@ export interface GovernorateInfo {
 
 export const GOVERNORATES: GovernorateInfo[] = [
   { code: 1, nameEn: "Cairo", nameAr: "القاهرة", region: "Cairo" },
+  { code: 6, nameEn: "6th of October", nameAr: "6 أكتوبر", region: "Cairo" },
   { code: 21, nameEn: "Giza", nameAr: "الجيزة", region: "Cairo" },
   { code: 14, nameEn: "Qalyubia", nameAr: "القليوبية", region: "Cairo" },
   { code: 2, nameEn: "Alexandria", nameAr: "الإسكندرية", region: "Alexandria" },

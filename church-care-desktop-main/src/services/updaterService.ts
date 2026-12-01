@@ -35,7 +35,7 @@ export async function checkForAppUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriEnv()) {
     return {
       available: false,
-      currentVersion: "1.4.0",
+      currentVersion: "1.4.1",
       error: "ميزة التحديث التلقائي متاحة فقط في تطبيق سطح المكتب."
     };
   }
@@ -57,13 +57,13 @@ export async function checkForAppUpdates(): Promise<UpdateCheckResult> {
 
     return {
       available: false,
-      currentVersion: update?.currentVersion || "1.4.0"
+      currentVersion: update?.currentVersion || "1.4.1"
     };
   } catch (err: any) {
     console.warn("Auto-update check failed:", err);
     return {
       available: false,
-      currentVersion: "1.4.0",
+      currentVersion: "1.4.1",
       error: err?.message || String(err)
     };
   }
