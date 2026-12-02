@@ -67,11 +67,8 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
         typeof window !== "undefined" &&
         ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
       if (isTauri) {
-        const { Command } = await import("@tauri-apps/plugin-shell");
-        // Windows 'explorer', Mac 'open'
-        const isMac = navigator.userAgent.toLowerCase().includes("mac");
-        const openCmd = isMac ? "open" : "explorer";
-        await Command.create(openCmd, [outputPath]).execute();
+        const { invoke } = await import("@tauri-apps/api/core");
+        await invoke("open_file_native", { path: outputPath });
       }
     } catch (e) {
       console.warn("Could not open file natively:", e);

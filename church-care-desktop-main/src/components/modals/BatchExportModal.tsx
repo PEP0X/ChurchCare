@@ -262,14 +262,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
     if (!resultPath) return;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      // Try to open using native system viewer
-      await invoke("tauri", {
-        __tauriModule: "Shell",
-        message: { cmd: "open", path: resultPath }
-      }).catch(async () => {
-        const { open } = await import("@tauri-apps/plugin-shell");
-        await open(resultPath);
-      });
+      await invoke("open_file_native", { path: resultPath });
     } catch (err: any) {
       onToast(`الملف محفوظ في: ${resultPath}`, "info");
     }

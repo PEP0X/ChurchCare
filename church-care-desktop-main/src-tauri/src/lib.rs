@@ -77,6 +77,46 @@ fn read_text_file(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn open_file_native(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("مسار الملف فارغ".to_string());
+    }
+    if !std::path::Path::new(trimmed).exists() {
+        return Err(format!("الملف غير موجود: {}", trimmed));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("تعذر فتح الملف: {}", e))?;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("تعذر فتح الملف: {}", e))?;
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("تعذر فتح الملف: {}", e))?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
 fn read_image_data_url(path: String) -> Result<String, String> {
     ensure_licensed()?;
 
@@ -239,6 +279,7 @@ pub fn run() {
             save_text_file,
             read_text_file,
             read_image_data_url,
+            open_file_native,
             get_device_hwid,
             check_license_status,
             check_license_heartbeat,

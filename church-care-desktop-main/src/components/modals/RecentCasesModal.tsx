@@ -63,13 +63,22 @@ export const RecentCasesModal: React.FC<RecentCasesModalProps> = ({
     }
   }, [isOpen]);
 
-  const loadCases = async () => {
+  const loadCases = async (queryStr?: string) => {
     setIsLoading(true);
-    const [list, stats] = await Promise.all([getRecentCases(), getVaultStats()]);
+    const [list, stats] = await Promise.all([getRecentCases(queryStr), getVaultStats()]);
     setCases(list);
     setVaultStats(stats);
     setIsLoading(false);
   };
+
+  // Live Rust FTS5 search across the full encrypted SQLite vault when typing in Tauri
+  useEffect(() => {
+    if (!isOpen || !isTauriVaultAvailable()) return;
+    const timer = setTimeout(() => {
+      getRecentCases(searchQuery).then((list) => setCases(list));
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [searchQuery, isOpen]);
 
   const handleExportEncryptedVault = async () => {
     try {

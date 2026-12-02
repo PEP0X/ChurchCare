@@ -36,6 +36,11 @@ import {
   isWifeAbsent,
   getWifeStatusLabel
 } from '../../utils/caseStudyUtils';
+import {
+  checkDuplicateNationalId,
+  generateCaseRecordId,
+  type DuplicateNationalIdMatch
+} from '../../services/caseLibraryService';
 
 interface InteractiveDocumentCanvasProps {
   page: number;
@@ -507,6 +512,50 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
       return () => clearTimeout(timer);
     }
   }, [highlightedFieldId, page]);
+
+  // Live duplicate National ID detection across the Encrypted SQLite Vault for Page 2 & Page 3
+  const [duplicateNidMap, setDuplicateNidMap] = React.useState<Record<string, DuplicateNationalIdMatch[]>>({});
+  const currentCaseRecordId = React.useMemo(() => generateCaseRecordId(data), [data]);
+
+  const activePageNidKey = React.useMemo(() => {
+    if (page !== 2 && page !== 3) return '';
+    const fields: FieldConfig[] = layout[page] || DEFAULT_DOCUMENT_LAYOUT[page] || [];
+    const pairs: string[] = [];
+    for (const f of fields) {
+      if (f.binding.includes('national_id') || f.id.includes('_nid')) {
+        const v = String(getValueByPath(data, f.binding) || '').replace(/\D/g, '');
+        if (v.length === 14) {
+          pairs.push(`${f.id}:${v}`);
+        }
+      }
+    }
+    return pairs.join('|');
+  }, [page, data, layout]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    if (!activePageNidKey) {
+      setDuplicateNidMap({});
+      return;
+    }
+    const entries = activePageNidKey.split('|').map((p) => p.split(':'));
+    Promise.all(
+      entries.map(async ([fieldId, nid]) => {
+        const matches = await checkDuplicateNationalId(nid, currentCaseRecordId);
+        return [fieldId, matches] as const;
+      })
+    ).then((results) => {
+      if (cancelled) return;
+      const next: Record<string, DuplicateNationalIdMatch[]> = {};
+      for (const [fid, matches] of results) {
+        if (matches.length > 0) next[fid] = matches;
+      }
+      setDuplicateNidMap(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activePageNidKey, currentCaseRecordId]);
 
   const handleFieldChange = (binding: string, val: any) => {
     const updated = applyFieldChange(data, binding, val, { lockedChurchName });
@@ -1100,6 +1149,25 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
 
       {/* Dynamic Overlay Fields from Visual Studio Layout */}
       <div className="absolute inset-0 select-auto">
+        {/* Floating Duplicate National ID Alert Banner when any NID on this page exists in another case */}
+        {Object.keys(duplicateNidMap).length > 0 && (
+          <div className="absolute top-2 left-4 right-4 z-40 px-3 py-2 rounded-xl bg-rose-950/95 border border-rose-500/60 text-rose-100 shadow-xl text-xs flex items-center gap-2 backdrop-blur-sm">
+            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+            <div className="leading-snug">
+              <span className="font-bold text-amber-300">تنبيه تكرار رقم قومي في قاعدة البيانات: </span>
+              {Object.values(duplicateNidMap)
+                .flat()
+                .slice(0, 2)
+                .map((m, i) => (
+                  <span key={`${m.caseId}-${m.nationalId}-${i}`} className="ml-2">
+                    ({m.nationalId}) مسجل في حالة «{m.headName}» كـ {m.role}
+                    {m.churchStudyId ? ` • بحث #${m.churchStudyId}` : ''}
+                  </span>
+                ))}
+            </div>
+          </div>
+        )}
+
         {/* In-Canvas Quick Husband & Wife Status Pills for Page 2 */}
         {page === 2 && (
           <>
@@ -1610,11 +1678,15 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
           const hasVal = rawStr.trim().length > 0;
           const nidInfo = isNationalId ? parseEgyptianNationalId(rawStr) : null;
           const isNidValid = nidInfo?.isValid;
+          const dupMatches = isNationalId ? (duplicateNidMap[field.id] || []) : [];
+          const hasDuplicateNid = dupMatches.length > 0;
 
           // Determine dynamic border & background state for National ID, totals, or normal inputs
           let borderStyles = 'border border-slate-300/80 bg-white/40 hover:bg-amber-500/10 focus:bg-white/95 focus:border-amber-500/90';
           if (isNationalId && hasVal) {
-            if (isNidValid) {
+            if (hasDuplicateNid) {
+              borderStyles = 'border-2 border-amber-500 bg-amber-100/50 ring-2 ring-rose-500/40 text-rose-950 font-bold shadow-sm';
+            } else if (isNidValid) {
               borderStyles = 'border-2 border-emerald-500 bg-emerald-50/25 ring-2 ring-emerald-500/20 text-emerald-950 font-bold shadow-sm';
             } else {
               borderStyles = 'border-2 border-rose-500 bg-rose-50/35 ring-2 ring-rose-500/30 text-rose-950 font-bold shadow-sm';
@@ -1704,7 +1776,9 @@ export const InteractiveDocumentCanvas: React.FC<InteractiveDocumentCanvasProps>
                 id={`field-input-${field.id}`}
                 title={
                   isNationalId && hasVal
-                    ? (isNidValid
+                    ? (hasDuplicateNid
+                        ? `⚠️ تنبيه تكرار في قاعدة البيانات: مسجل في حالة «${dupMatches[0].headName}» (${dupMatches[0].role}${dupMatches[0].churchStudyId ? ` • بحث #${dupMatches[0].churchStudyId}` : ''})`
+                        : isNidValid
                         ? `✓ الرقم القومي سليم: ${nidInfo.governorate} • ${nidInfo.age} سنة • ${nidInfo.gender}`
                         : `⚠️ ${nidInfo?.errorMessage || 'الرقم القومي غير صحيح'}`)
                     : isPage4Total
