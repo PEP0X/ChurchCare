@@ -19,10 +19,11 @@ use self::stamper::{
     pct_to_pdf_rect, StampingContext,
 };
 
-// Embed fonts & default layout directly into binary for 0ms loading & 100% offline portability
+// Embed fonts, default layout & base template PDF directly into binary for 0ms loading & 100% offline portability
 const REGULAR_FONT_BYTES: &[u8] = include_bytes!("../../../fonts/IBMPlexSansArabic-Regular.ttf");
 const BOLD_FONT_BYTES: &[u8] = include_bytes!("../../../fonts/IBMPlexSansArabic-Bold.ttf");
 const DEFAULT_LAYOUT_JSON: &str = include_str!("../config/document_layout.json");
+const EMBEDDED_TEMPLATE_PDF: &[u8] = include_bytes!("../../../بحث أخوة الرب 2026 V3.pdf");
 
 static TEMPLATE_BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 static DEFAULT_LAYOUT: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
@@ -50,8 +51,11 @@ pub fn find_template_pdf() -> Result<PathBuf, String> {
         PathBuf::from(filename),
         PathBuf::from(format!("../{}", filename)),
         exe_dir.join(filename),
+        exe_dir.join("_up_").join(filename),
         exe_dir.join("resources").join(filename),
+        exe_dir.join("resources").join("_up_").join(filename),
         exe_dir.join("../Resources").join(filename),
+        exe_dir.join("../Resources").join("_up_").join(filename),
         PathBuf::from("src-tauri").join(filename),
         PathBuf::from("../src-tauri").join(filename),
     ];
@@ -68,15 +72,22 @@ pub fn find_template_pdf() -> Result<PathBuf, String> {
     ))
 }
 
-/// Cached access to template PDF bytes in memory for ultra-fast (sub-millisecond) loads
+/// Cached access to template PDF bytes in memory for ultra-fast (sub-millisecond) loads.
+/// Uses an external template if overridden via TEMPLATE_PDF_PATH or found on disk,
+/// and seamlessly falls back to the compile-time embedded template PDF (guaranteed never to fail).
 pub fn get_template_bytes() -> Result<&'static [u8], String> {
     if let Some(bytes) = TEMPLATE_BYTES.get() {
         return Ok(bytes.as_slice());
     }
-    let path = find_template_pdf()?;
-    let bytes = fs::read(&path).map_err(|e| format!("فشل قراءة ملف قالب الـ PDF الأصلي: {}", e))?;
-    let _ = TEMPLATE_BYTES.set(bytes);
-    Ok(TEMPLATE_BYTES.get().unwrap().as_slice())
+    if let Ok(path) = find_template_pdf() {
+        if let Ok(bytes) = fs::read(&path) {
+            let _ = TEMPLATE_BYTES.set(bytes);
+            if let Some(cached) = TEMPLATE_BYTES.get() {
+                return Ok(cached.as_slice());
+            }
+        }
+    }
+    Ok(EMBEDDED_TEMPLATE_PDF)
 }
 
 /// Helper to ensure a page dictionary has a valid `/Resources` dictionary with `/Font` and `/XObject`
